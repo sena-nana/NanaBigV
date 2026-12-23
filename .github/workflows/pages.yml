@@ -24,11 +24,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Set up Node.js and Yarn
-        uses: sena-nana/LiliaUI/.github/actions/setup-node-yarn@8cdf9fce6f86b903a475ac852bce0627f237baf5
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
 
       - name: Build docs
-        run: corepack yarn docs:build
+        working-directory: docs
+        run: |
+          npm ci
+          npm run build
 
       - name: Configure Pages
         uses: actions/configure-pages@v6

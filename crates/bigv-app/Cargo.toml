@@ -1,0 +1,19 @@
+[package]
+name = "bigv-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NaNaBigV 桌面应用"
+
+[[bin]]
+name = "nanabigv"
+path = "src/main.rs"
+
+[dependencies]
+bigv-core = { path = "../bigv-core" }
+nana-app-icon.workspace = true
+nana-ui = { workspace = true, features = ["hosted", "bundled-fonts", "icons-tabler", "no-default-app-icon"] }
+nana-ui-platform.workspace = true
+
+[build-dependencies]
+nana-app-icon = { workspace = true, features = ["embed"] }

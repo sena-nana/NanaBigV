@@ -56,9 +56,7 @@ body:
       description: 如果和本机环境有关，再填写这些信息。
       value: |
         - OS:
-        - 模板版本 / commit:
-        - Node / Yarn:
-        - Rust:
+        - 应用版本 / commit:
         - 相关配置:
     validations:
       required: false

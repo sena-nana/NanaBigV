@@ -2,25 +2,33 @@
 
 NaNaBigV 是一个面向主播的本地直播辅助产品，用于直播演练、冷场救场、弹幕灵感、互动节奏控制和控场提词。
 
-系统以主播语音转文本为主输入，结合 Echo-Live 输入和直播画面识别摘要作为增强上下文，请求 OpenAI 兼容格式的 AI provider，生成可审核的观众互动候选，并通过改造 [xfgryujk/blivechat](https://github.com/xfgryujk/blivechat) 前端呈现本地弹幕互动效果。
+系统以主播语音文本为主输入，Echo-Live 作为增强输入，请求 OpenAI 兼容接口生成模拟观众互动，经过安全规则、质量过滤和人工审核后上屏。
 
-## V1 目标
+桌面应用由 Rust 和 [NanaUI](https://github.com/sena-nana/NanaUI) 实现，不含 WebView 和前端工具链。
 
-- 围绕一个主播、一个直播间、本地单操作者完成最小闭环。
-- 以主播语音为必需输入，支持 Echo-Live 与视觉上下文作为可选增强。
-- 支持 4 类互动输出：`danmaku`、`gift`、`super_chat`、`membership`。
-- 用结构化长期记忆保存主播设定、历史互动事实、观众画像和场次摘要，持续影响后续生成。
-- 将主界面定位为直播节奏控制台，而不是伪造真实观众的聊天机器人。
+## 现状
 
-## MVP 页面
+- 语音识别（ASR）尚未接入：主播说的话目前需要手动输入，或由 Echo-Live 提供。
+- 互动只显示在应用内的“已上屏”列表，尚无 OBS 或 blivechat 输出。
+- 没有配置模型时使用本地模板，内容固定，不会回应具体的话。
 
-- 工作台：快速开始、继续配置、状态检查和最近复盘摘要。
-- 新建直播：4 步向导配置直播类型、主题、主播状态、观众氛围和输出模式。
-- 直播中控台：展示直播状态、弹幕候选、主播提词、冷场救急按钮和本地 blivechat 投递。
-- AI 观众：管理观众组、语言风格、频率、行为概率、边界规则和记忆范围。
-- 话题库：维护今日大纲、话题卡和梗库，所有话题都标注使用阶段。
-- 安全设置：管理输出模式、安全规则、质量过滤和频率限制。
-- 弹幕记录：查看生成、采用、忽略、改写、拦截和投递协议记录。
+## 页面
+
+- 直播：待审核互动居中，键盘即可采用、改写、忽略；左边是主播语音和 Echo-Live，右边是提词和已上屏，底部是冷场救急。
+- 准备：直播方案、话题卡、观众组和梗库。
+- 复盘：互动记录与 4 层长期记忆，包括等待确认的记忆。
+- 设置：生成模型、输出与节奏、安全规则、质量过滤、Echo-Live、外观和演练。
+
+直播页快捷键：
+
+| 按键 | 作用 |
+| --- | --- |
+| `A` 或 `Ctrl+Enter` | 采用当前候选（`Ctrl+Enter` 在输入框里也有效） |
+| `E` | 改写，`Enter` 上屏 |
+| `X` | 忽略 |
+| `↑` `↓` | 切换候选 |
+| `P` | 暂停或继续 |
+| `Esc` | 取消改写，或离开输入框回到审核 |
 
 ## 非目标
 
@@ -34,6 +42,7 @@ NaNaBigV 是一个面向主播的本地直播辅助产品，用于直播演练�
 
 - [架构文档](./docs/architecture.md)
 - [开发 TODO](./docs/todo.md)
+- [2026-12 整体检查](./docs/review-2026-12.md)
 - [开发启动](./docs/guide/development.md)
 - [Agent 协作规范](./AGENTS.md)
 - [视觉设计标准](./DESIGN.md)
@@ -47,27 +56,16 @@ NaNaBigV 是一个面向主播的本地直播辅助产品，用于直播演练�
 
 ### blivechat
 
-- 致谢：[xfgryujk/blivechat](https://github.com/xfgryujk/blivechat) 提供了用于 OBS 的 B 站直播评论栏与前端渲染思路，NaNaBigV 的互动展示层基于其前端效果和事件呈现方向进行改造。
-- 许可说明：blivechat 仓库当前标注为 MIT，NaNaBigV 在引用或改造相关实现时应保留必要的上游归属与许可信息。
+- 致谢：[xfgryujk/blivechat](https://github.com/xfgryujk/blivechat) 提供了用于 OBS 的 B 站直播评论栏与前端渲染思路，NaNaBigV 参考其事件呈现方向；当前版本不包含其代码，OBS 输出接入时再评估。
+- 许可说明：blivechat 仓库当前标注为 MIT，NaNaBigV 以后引用或改造相关实现时应保留必要的上游归属与许可信息。
 
 ## 本地命令
 
-项目工具链固定为 Node.js 26.5.0、Corepack 0.35.0 和 Yarn 4.17.1。Node.js 26 不再内置 Corepack，首次使用前需显式安装。
+需要 Rust stable（1.98 或更高）。
 
 ```bash
-npm install --global corepack@0.35.0
-corepack enable
-corepack yarn install --immutable
-yarn dev
-yarn tauri:dev
-yarn docs:dev
-yarn docs:build
+cargo run -p bigv-app
+cargo test --workspace
 ```
 
-如需完整验证，可执行：
-
-```bash
-yarn verify
-```
-
-`yarn verify` 会串行运行前端测试、前端构建和 Tauri Rust 编译检查。
+环境准备、文档站和发布见[开发启动](./docs/guide/development.md)。

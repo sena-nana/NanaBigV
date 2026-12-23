@@ -1,8 +1,0 @@
-{
-  "extends": "@lilia/config/tsconfig/node.json",
-  "include": [
-    "vite.config.ts",
-    "scripts/**/*.ts",
-    "docs/.vitepress/config.ts"
-  ]
-}

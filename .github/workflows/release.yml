@@ -19,64 +19,10 @@ permissions:
   contents: write
 
 jobs:
-  verify:
-    name: Verify release
-    runs-on: windows-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Resolve ref
-        id: release_ref
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $tag = "${{ inputs.tag }}"
-            $ref = "${{ inputs.ref }}"
-          } else {
-            $ref = $tag
-          }
-          if (-not $ref) {
-            $ref = $tag
-          }
-          if (-not $tag) {
-            throw "Release tag is required."
-          }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          if ($ref) {
-            "ref=$ref" >> $env:GITHUB_OUTPUT
-          }
-
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ steps.release_ref.outputs.ref || github.ref }}
-
-      - name: Set up Node.js and Yarn
-        uses: sena-nana/LiliaUI/.github/actions/setup-node-yarn@8cdf9fce6f86b903a475ac852bce0627f237baf5
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Verify template
-        run: corepack yarn verify
-
   publish-windows:
-    name: Publish Windows bundle
-    needs: verify
+    name: Publish Windows executable
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Resolve ref
@@ -106,11 +52,10 @@ jobs:
         with:
           ref: ${{ steps.release_ref.outputs.ref || github.ref }}
 
-      - name: Set up Node.js and Yarn
-        uses: sena-nana/LiliaUI/.github/actions/setup-node-yarn@8cdf9fce6f86b903a475ac852bce0627f237baf5
-
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Rust
         uses: actions/cache@v4
@@ -118,26 +63,20 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Resolve app metadata
-        id: app_metadata
-        shell: pwsh
-        run: |
-          $config = Get-Content app.config.json -Raw | ConvertFrom-Json
-          "product_title=$($config.productTitle)" >> $env:GITHUB_OUTPUT
+      - name: Test
+        run: cargo test --workspace --locked
 
-      - name: Build and publish Windows bundle
-        uses: tauri-apps/tauri-action@v1
+      - name: Build
+        run: cargo build --release --locked -p bigv-app
+
+      - name: Create draft release
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: .
-          tauriScript: corepack yarn tauri
-          tagName: ${{ steps.release_ref.outputs.tag }}
-          releaseName: ${{ steps.app_metadata.outputs.product_title }} ${{ steps.release_ref.outputs.tag }}
-          releaseDraft: true
-          generateReleaseNotes: true
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release_ref.outputs.tag }}
+        run: gh release create $env:TAG target/release/nanabigv.exe --draft --generate-notes --target (git rev-parse HEAD) --title "NaNaBigV $env:TAG"
