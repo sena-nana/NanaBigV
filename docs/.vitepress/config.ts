@@ -16,6 +16,7 @@ export default defineConfig({
   themeConfig: {
     nav: [
       { text: "概览", link: "/" },
+      { text: "定位", link: "/product" },
       { text: "架构", link: "/architecture" },
       { text: "TODO", link: "/todo" },
       { text: "开发启动", link: "/guide/development" },
@@ -25,6 +26,7 @@ export default defineConfig({
         text: "文档",
         items: [
           { text: "概览", link: "/" },
+          { text: "产品定位", link: "/product" },
           { text: "架构文档", link: "/architecture" },
           { text: "开发 TODO", link: "/todo" },
           { text: "开发启动", link: "/guide/development" },
