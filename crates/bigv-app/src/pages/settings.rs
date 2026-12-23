@@ -1,15 +1,17 @@
-//! 设置：模型、输出与限频、安全规则、Echo-Live、外观和数据。
+//! 设置：左边分类，右边一次只看一类。
 
 use crate::model::Msg;
-use crate::shell::page_heading;
 use crate::ui::{EchoStatus, Task, Ui};
-use crate::widgets::{action, choices, line_input, note, press, row_of, scroll, setting, toggle};
+use crate::widgets::{
+    action, choices, line_input, note, page, page_heading, press, rail_group, rail_row, row_of,
+    setting, toggle, with_rail,
+};
 use bigv_core::config::{Appearance, LiveAssistConfig, OutputMode, Toggle};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
-    GroupRow, IntoView, button, callout, path_text, select, settings_group, signal, text_input,
-    widget,
+    GroupRow, IntoView, button, callout, column, dynamic, path_text, select, settings_group,
+    signal, text_input, widget,
 };
 use nana_ui::runtime::{
     LengthSpec, NumberChanged, NumberInput, SelectOption, Stack, StatusTone, TextChanged, TextInput,
@@ -17,32 +19,91 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    Model,
+    Output,
+    Safety,
+    EchoLive,
+    Other,
+}
+
+const SECTIONS: [(Section, &str, &str); 5] = [
+    (Section::Model, "生成模型", "写弹幕用的模型。"),
+    (
+        Section::Output,
+        "输出与节奏",
+        "多久说一次、说多少、怎么上屏。",
+    ),
+    (
+        Section::Safety,
+        "安全与质量",
+        "按本地词表拦截，同时写进给模型的要求；含蓄的表达仍可能漏过，请以人工审核为准。",
+    ),
+    (
+        Section::EchoLive,
+        "Echo-Live",
+        "接收主播打字的内容，补充主播语音。",
+    ),
+    (Section::Other, "外观与数据", "主题、演练和本机数据。"),
+];
+
 pub fn view(ui: Ui) -> impl IntoView {
-    widget(Stack::fill_column(0.0).gap_step(SpacingStep::Xl).padding(20.0)).children((
-        page_heading("设置", ()),
-        scroll(
-            widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingRole::GroupInPage)
-                    .width(LengthSpec::Fill)
-                    .max_width(720.0)
-                    .with_layout(|layout| layout.padding_bottom = Some(LengthSpec::Px(24.0))),
+    let shown = signal(Section::Model);
+    let rows: Vec<_> = SECTIONS
+        .into_iter()
+        .map(|(section, label, _)| {
+            rail_row(
+                label.to_string(),
+                String::new(),
+                move || shown.get() == section,
+                move || shown.set(section),
             )
-            .children((
-                model(ui),
-                output(ui),
-                switches(ui, "安全规则", |config| &mut config.safety.basic_rules, |config| {
-                    &config.safety.basic_rules
-                }),
-                switches(ui, "质量过滤", |config| &mut config.safety.quality_filters, |config| {
-                    &config.safety.quality_filters
-                }),
-                note("安全规则按本地词表拦截，同时写进给模型的要求；含蓄的表达仍可能漏过，请以人工审核为准。"),
-                echo_live(ui),
-                other(ui),
-            )),
+        })
+        .collect();
+    with_rail(
+        rail_group("设置", (), column().gap(2.0).children(rows)),
+        dynamic(shown, move |shown| {
+            let (_, title, summary) = SECTIONS
+                .into_iter()
+                .find(|(section, _, _)| section == shown)
+                .unwrap_or(SECTIONS[0]);
+            let content = match shown {
+                Section::Model => model(ui).into_any(),
+                Section::Output => output(ui).into_any(),
+                Section::Safety => safety(ui).into_any(),
+                Section::EchoLive => echo_live(ui).into_any(),
+                Section::Other => other(ui).into_any(),
+            };
+            page((
+                page_heading(title.to_string(), summary.to_string(), ()),
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingRole::GroupInPage)
+                        .width(LengthSpec::Fill)
+                        .max_width(760.0),
+                )
+                .children(content),
+            ))
+        }),
+    )
+}
+
+fn safety(ui: Ui) -> impl IntoView {
+    (
+        switches(
+            ui,
+            "安全规则",
+            |config| &mut config.safety.basic_rules,
+            |config| &config.safety.basic_rules,
         ),
-    ))
+        switches(
+            ui,
+            "质量过滤",
+            |config| &mut config.safety.quality_filters,
+            |config| &config.safety.quality_filters,
+        ),
+    )
 }
 
 fn model(ui: Ui) -> impl IntoView {
@@ -71,7 +132,7 @@ fn model(ui: Ui) -> impl IntoView {
         _ => (String::new(), false),
     };
     settings_group(
-        Some("生成模型".into()),
+        None,
         vec![
             setting(
                 "接口地址",
@@ -187,7 +248,7 @@ fn number(
 fn output(ui: Ui) -> impl IntoView {
     let safety = ui.config.with_untracked(|config| config.safety.clone());
     settings_group(
-        Some("输出与节奏".into()),
+        None,
         vec![
             setting(
                 "输出方式",
@@ -310,7 +371,7 @@ fn echo_live(ui: Ui) -> impl IntoView {
         EchoStatus::Failed(error) => error,
     };
     settings_group(
-        Some("Echo-Live".into()),
+        None,
         vec![
             setting(
                 "地址",
@@ -336,7 +397,7 @@ fn echo_live(ui: Ui) -> impl IntoView {
 
 fn other(ui: Ui) -> impl IntoView {
     settings_group(
-        Some("其他".into()),
+        None,
         vec![
             setting(
                 "外观",

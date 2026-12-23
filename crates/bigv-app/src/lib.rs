@@ -1,8 +1,10 @@
 //! NaNaBigV 桌面应用：界面、后台任务和落盘。直播逻辑在 `bigv-core`。
 
 pub mod app;
+mod card_activation;
 pub mod model;
 mod pages;
 pub mod shell;
+mod top_bar;
 pub mod ui;
 mod widgets;

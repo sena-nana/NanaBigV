@@ -3,16 +3,19 @@
 use crate::model::Msg;
 use crate::ui::Ui;
 use nana_ui::ButtonKind;
+use nana_ui::core::shared::Shared;
 use nana_ui::runtime::view::{
-    El, GroupRow, IntoProp, IntoView, SettingsRowElExt, SliderElExt, StyledComponent, button,
-    group_row_on_line, segmented, segmented_option, settings_row, signal, slider, switch,
-    text_input, widget,
+    EachExt, El, GroupRow, IntoProp, IntoView, SettingsRowElExt, SliderElExt, StyledComponent,
+    button, chip, group_row_on_line, list_item, segmented, segmented_option, settings_row, signal,
+    slider, switch, text_input, widget,
 };
 use nana_ui::runtime::{
-    AlignSpec, Button, LengthSpec, RangeChanged, ScrollAxes, ScrollView, SemanticColorRole, Stack,
-    Text, TextArea, TextChanged, TextInput,
+    AlignSpec, Button, DisplaySpec, GridRepeatAuto, GridTrack, GridTrackListUnsupported,
+    JustifySpec, LengthSpec, ListItem, RangeChanged, ScrollAxes, ScrollView, SemanticColorRole,
+    Stack, Text, TextArea, TextChanged, TextInput, TextSubmitted,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::widgets::ChipDismissed;
 use std::sync::Arc;
 
 const FIELD_WIDTH: f32 = 280.0;
@@ -46,6 +49,179 @@ pub fn row_of(gap: SpacingStep) -> El<Stack> {
             .align(AlignSpec::Center),
     )
 }
+
+/// 按可用宽度自动排列的等宽格子，每格至少 `min` 宽。
+pub fn grid(min: f32) -> El<Stack> {
+    widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Fill)
+            .gap_step(SpacingStep::Lg)
+            .align(AlignSpec::Stretch)
+            .with_layout(|layout| {
+                layout.display = Some(DisplaySpec::Grid);
+                layout.grid.columns_repeat = Some(Shared::new(GridRepeatAuto {
+                    kind: GridTrackListUnsupported::RepeatAutoFill,
+                    tracks: vec![GridTrack::MinMax {
+                        min_px: min,
+                        fr: 1.0,
+                        max_px: None,
+                    }],
+                    ..GridRepeatAuto::default()
+                }));
+            }),
+    )
+}
+
+/// 固定列数的等宽格子。
+pub fn columns(count: usize) -> El<Stack> {
+    grid(0.0).bind(move |stack: &mut Stack| {
+        let layout = stack.layout_mut();
+        layout.grid.columns_repeat = None;
+        layout.grid.columns = Some(vec![GridTrack::Fr(1.0); count]);
+    })
+}
+
+/// 放得下就排成一行，放不下就换行。
+pub fn wrapping(gap: SpacingStep) -> El<Stack> {
+    widget(
+        Stack::row(0.0)
+            .gap_step(gap)
+            .width(LengthSpec::Fill)
+            .align(AlignSpec::Center)
+            .wrap(true),
+    )
+}
+
+// ---- 页面骨架：左边目录，右边内容 ----
+
+const RAIL_WIDTH: f32 = 208.0;
+
+pub fn with_rail(rail: impl IntoView, content: impl IntoView) -> impl IntoView {
+    widget(Stack::fill_row(0.0).min_height(LengthSpec::Px(0.0))).children((
+        widget(
+            Stack::column(0.0)
+                .width(LengthSpec::Px(RAIL_WIDTH))
+                .height(LengthSpec::Fill)
+                .min_height(LengthSpec::Px(0.0))
+                .shrink(0.0)
+                .surface(SemanticColorRole::Surface),
+        )
+        .children(scroll(
+            widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .gap_step(SpacingStep::Xxxl)
+                    .padding_step(SpacingStep::Lg, SpacingStep::Xxl),
+            )
+            .children(rail),
+        )),
+        content,
+    ))
+}
+
+/// 目录里的一组，标题右侧可放“新建”。
+pub fn rail_group(title: &str, tool: impl IntoView, rows: impl IntoView) -> impl IntoView {
+    col(SpacingStep::Xs).children((
+        widget(
+            Stack::row(0.0)
+                .width(LengthSpec::Fill)
+                .align(AlignSpec::Center)
+                .padding_xy(8.0, 0.0),
+        )
+        .children((section(title.to_string()).flex_grow(Some(1.0)), tool)),
+        rows,
+    ))
+}
+
+pub fn rail_row(
+    label: impl IntoProp<String>,
+    detail: impl IntoProp<String>,
+    selected: impl Fn() -> bool + Send + 'static,
+    choose: impl Fn() + Send + Sync + 'static,
+) -> El<ListItem> {
+    list_item("")
+        .label(label)
+        .detail(detail)
+        .selected(selected)
+        .on_activate(choose)
+}
+
+/// 右侧内容页：统一的边距、限宽和滚动。
+pub fn page(content: impl IntoView) -> impl IntoView {
+    scroll(
+        widget(
+            Stack::column(0.0)
+                .width(LengthSpec::Fill)
+                .max_width(1080.0)
+                .gap_step(SpacingRole::GroupInPage)
+                .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl),
+        )
+        .children(content),
+    )
+}
+
+/// 页面标题、一句说明和右侧操作。
+pub fn page_heading(
+    title: impl IntoProp<String>,
+    summary: impl IntoProp<String>,
+    tools: impl IntoView,
+) -> impl IntoView {
+    row_of(SpacingStep::Md).children((
+        grow_col(SpacingStep::Xxs).children((
+            styled(
+                title,
+                TypeRole::Display,
+                TextWeight::Bold,
+                SemanticColorRole::Text,
+            ),
+            note(summary),
+        )),
+        tools,
+    ))
+}
+
+/// 标题在上的一组内容。
+pub fn block(title: impl IntoProp<String>, content: impl IntoView) -> impl IntoView {
+    col(SpacingStep::Md).children((section(title), content))
+}
+
+/// 列表里一条带底色的内容。
+pub fn plate() -> El<Stack> {
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .shrink(0.0)
+            .padding_step(SpacingStep::Xl, SpacingStep::Md)
+            .surface(SemanticColorRole::Surface)
+            .radius(RadiusTier::Md),
+    )
+}
+
+/// 用名字首字代表一位观众；熟客用强调色。
+pub fn avatar(name: &str, regular: bool) -> impl IntoView + use<> {
+    let (fill, color) = if regular {
+        (
+            SemanticColorRole::AccentSoft,
+            SemanticColorRole::AccentOnSoft,
+        )
+    } else {
+        (SemanticColorRole::Active, SemanticColorRole::Muted)
+    };
+    let initial = name.chars().next().map(String::from).unwrap_or_default();
+    widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(AVATAR))
+            .height(LengthSpec::Px(AVATAR))
+            .shrink(0.0)
+            .align(AlignSpec::Center)
+            .justify(JustifySpec::Center)
+            .surface(fill)
+            .radius(RadiusTier::Full),
+    )
+    .children(styled(initial, TypeRole::Hint, TextWeight::Semibold, color))
+}
+
+const AVATAR: f32 = 22.0;
 
 /// 占满剩余高度的纵向滚动区。
 pub fn scroll(content: impl IntoView) -> impl IntoView {
@@ -191,6 +367,60 @@ pub fn paragraph(
         .placeholder(Arc::from(placeholder))
         .model(value)
         .on(move |event: &TextChanged| change(event.value.to_string()))
+}
+
+/// 标签在上、占满一格的输入。
+pub fn labeled(label: &str, control: impl IntoView) -> impl IntoView {
+    col(SpacingStep::Sm).children((section(label.to_string()), control))
+}
+
+/// 词表：每个词一个标签，点叉删除，回车添加。
+pub fn words<Change>(
+    initial: &[String],
+    placeholder: &str,
+    change: Change,
+) -> impl IntoView + use<Change>
+where
+    Change: Fn(Vec<String>) + Send + Sync + Clone + 'static,
+{
+    let items = signal(initial.to_vec());
+    let draft = signal(String::new());
+    let remove = {
+        let change = change.clone();
+        move |word: &str| {
+            let mut next = items.get_untracked();
+            next.retain(|entry| entry != word);
+            items.set(next.clone());
+            change(next);
+        }
+    };
+    col(SpacingStep::Md).children((
+        text_input()
+            .label(Some(Arc::from(placeholder)))
+            .placeholder(Arc::from(placeholder))
+            .model(draft)
+            .on_submit(move |event: &TextSubmitted| {
+                let mut next = items.get_untracked();
+                for word in event.value.split(['、', '，', ',']) {
+                    let word = word.trim();
+                    if !word.is_empty() && !next.iter().any(|entry| entry == word) {
+                        next.push(word.to_string());
+                    }
+                }
+                draft.set(String::new());
+                items.set(next.clone());
+                change(next);
+            })
+            .width(Some(LengthSpec::Fill)),
+        items
+            .each(String::clone, move |word| {
+                let remove = remove.clone();
+                chip(Arc::<str>::from(word.as_str()))
+                    .bind(|chip| chip.dismissible = true)
+                    .on(move |_: &ChipDismissed| remove(&word))
+            })
+            .container(wrapping(SpacingStep::Sm)),
+    ))
 }
 
 /// 每行一项的列表。

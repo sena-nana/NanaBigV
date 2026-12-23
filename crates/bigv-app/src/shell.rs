@@ -1,40 +1,30 @@
-//! 应用外壳：导航、页面切换、全局提示、确认框和快捷键。
+//! 应用外壳：页面切换、全局提示、确认框和快捷键。
 
+use crate::card_activation::CardActivation;
 use crate::model::Msg;
 use crate::pages;
+use crate::top_bar;
 use crate::ui::{Page, Sender, Ui};
-use crate::widgets::{col, press, row_of};
+use crate::widgets::press;
 use nana_ui::icons_tabler as icons;
-use nana_ui::runtime::view::{
-    IntoView, SidebarFrameElExt, SidebarRowSlotsElExt, button, callout, column, dynamic, icon,
-    signal, widget,
-};
+use nana_ui::runtime::view::{IntoView, button, callout, column, divider, dynamic, signal, widget};
 use nana_ui::runtime::{
-    ActionDescriptor, ActionRegistry, Activate, AppContext, CONTEXT_MODAL, CONTEXT_TEXT_INPUT,
+    ActionDescriptor, ActionRegistry, AppContext, CONTEXT_MODAL, CONTEXT_TEXT_INPUT,
     CapturedStroke, ConfirmDialog, ConfirmIntent, ContextPredicate, DialogToggled, DocumentId,
-    FrameworkError, Icon, KeyBinding, KeyContext, KeyModifiers, Keymap, KeymapState, LengthSpec,
-    OverlayHost, PositionSpec, SemanticColorRole, SidebarFrame, SidebarRow, SidebarRowState, Stack,
-    StatusTone, Text,
+    FrameworkError, KeyBinding, KeyContext, KeyModifiers, Keymap, KeymapState, LengthSpec,
+    OverlayHost, PositionSpec, SemanticColorRole, Stack, StatusTone,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::SpacingStep;
 use nana_ui::{ButtonKind, RoutedInput};
 use std::cell::Cell;
 use std::sync::Arc;
-
-const SIDEBAR_WIDTH: f32 = 132.0;
-
-const PAGES: [(Page, &str, Icon); 4] = [
-    (Page::Live, "直播", icons::BROADCAST),
-    (Page::Prepare, "准备", icons::CLIPBOARD_LIST),
-    (Page::Review, "复盘", icons::HISTORY),
-    (Page::Settings, "设置", icons::SETTINGS),
-];
 
 pub fn mount(
     cx: &mut AppContext,
     document: DocumentId,
     send: Sender,
 ) -> Result<(Ui, Keys), FrameworkError> {
+    cx.install(&CardActivation)?;
     let slot = Cell::new(None);
     cx.mount_view_root(document, || {
         let ui = Ui::new(send);
@@ -47,12 +37,9 @@ pub fn mount(
 }
 
 fn root(ui: Ui) -> impl IntoView {
-    let content = widget(
-        Stack::fill_column(0.0)
-            .surface(SemanticColorRole::Background)
-            .min_width(LengthSpec::Px(0.0)),
-    )
-    .children((
+    widget(Stack::fill_column(0.0).surface(SemanticColorRole::Background)).children((
+        top_bar::view(ui),
+        divider(),
         problem_banner(ui),
         dynamic(ui.page, move |page| match page {
             Page::Live => pages::live::view(ui).into_any(),
@@ -60,44 +47,8 @@ fn root(ui: Ui) -> impl IntoView {
             Page::Review => pages::review::view(ui).into_any(),
             Page::Settings => pages::settings::view(ui).into_any(),
         }),
-    ));
-    widget(Stack::fill_row(0.0)).children((sidebar(ui), content, removal_dialog(ui)))
-}
-
-fn sidebar(ui: Ui) -> impl IntoView {
-    let entries: Vec<_> = PAGES
-        .into_iter()
-        .map(|(page, label, glyph)| {
-            widget(SidebarRow::new(label))
-                .leading(icon(glyph))
-                .bind(move |row| {
-                    row.state = if ui.page.get() == page {
-                        SidebarRowState::Active
-                    } else {
-                        SidebarRowState::Idle
-                    };
-                })
-                .on(move |_: &Activate| ui.send(Msg::Open(page)))
-        })
-        .collect();
-    widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Px(SIDEBAR_WIDTH))
-            .height(LengthSpec::Fill)
-            .shrink(0.0)
-            .surface(SemanticColorRole::Surface)
-            .padding_step(SpacingStep::Md, SpacingStep::Xl),
-    )
-    .children(
-        widget(SidebarFrame::new())
-            .top(widget(
-                Text::new("NaNaBigV")
-                    .role(TypeRole::Section)
-                    .weight(TextWeight::Bold)
-                    .color(SemanticColorRole::Text),
-            ))
-            .body(col(SpacingStep::Xxs).children(entries)),
-    )
+        removal_dialog(ui),
+    ))
 }
 
 /// 落盘或读取问题：影响数据安全，任何页面都要看得到。
@@ -237,20 +188,6 @@ impl Keys {
     }
 }
 
-/// 页面标题行：左边标题，右边操作。
-pub fn page_heading(title: &str, tools: impl IntoView) -> impl IntoView {
-    row_of(SpacingStep::Md).children((
-        widget(
-            Text::new(title)
-                .role(TypeRole::Heading)
-                .weight(TextWeight::Bold)
-                .color(SemanticColorRole::Text),
-        ),
-        widget(Stack::spacer()),
-        tools,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +273,34 @@ mod tests {
             bench.send(Msg::Open(page), T0);
             assert_eq!(bench.ui.page.get_untracked(), page);
         }
+    }
+
+    #[test]
+    fn selectable_cards_respond_to_activation() {
+        use nana_ui::runtime::InteractiveCard;
+        let mut bench = Bench::new("cards", 9007);
+        let id = DocumentId::new(9007).unwrap();
+        let cx = bench.document.context_mut();
+        let card = cx.create_component(id, InteractiveCard::new()).unwrap();
+        assert!(cx.activate_node(card.stable_id()).unwrap());
+    }
+
+    #[test]
+    fn starting_from_a_plan_switches_to_it() {
+        let mut bench = Bench::new("start-plan", 9008);
+        bench.ui.edit_config(|config| {
+            let plan = bigv_core::config::LivePlan {
+                id: "second".into(),
+                ..config.current_plan().clone()
+            };
+            config.plans.push(plan);
+        });
+        bench.receive(T0);
+        bench.send(Msg::Open(Page::Prepare), T0);
+        bench.send(Msg::StartWithPlan("second".into()), T0);
+        assert_eq!(bench.ui.config.get_untracked().current_plan_id, "second");
+        assert_eq!(bench.ui.page.get_untracked(), Page::Live);
+        assert!(bench.ui.session.get_untracked().is_some());
     }
 
     #[test]
@@ -433,10 +398,10 @@ mod tests {
         bench.model.tick(T0);
         bench.model.tick(T0 + 20_000);
         bench.settle(T0 + 20_000);
-        assert_eq!(bench.ui.events.get_untracked().len(), 2);
+        assert_eq!(bench.ui.turns.get_untracked().len(), 2);
         bench.send(Msg::SetPaused(true), T0 + 21_000);
         bench.model.tick(T0 + 60_000);
         bench.settle(T0 + 60_000);
-        assert_eq!(bench.ui.events.get_untracked().len(), 2);
+        assert_eq!(bench.ui.turns.get_untracked().len(), 2);
     }
 }

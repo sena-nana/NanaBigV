@@ -6,7 +6,7 @@ use crate::config::{
     GenerationRecord, LiveAssistConfig, MAX_GENERATION_RECORDS, OutputMode, RecordStatus,
     TopicCard, TopicStage,
 };
-use crate::context::{ContextEvent, ContextEventInput, ContextSourceKind, ContextWindowState};
+use crate::context::{ContextEventInput, ContextSourceKind, ContextWindowState};
 use crate::local;
 use crate::memory::{MemoryLayer, MemoryStability, MemoryStoreSnapshot, MemoryWrite};
 use crate::planner::{
@@ -16,6 +16,7 @@ use crate::planner::{
 use crate::prompt::{self, Generated, PromptInput};
 use crate::rng::Rng;
 use crate::safety;
+use crate::timeline::{Timeline, Turn, TurnKind};
 use std::collections::{HashMap, VecDeque};
 
 const MAX_PENDING: usize = 8;
@@ -45,7 +46,9 @@ pub struct Candidate {
     pub content: String,
     pub amount: Option<String>,
     pub trigger: String,
-    /// 生成时主播刚说的话。
+    /// 所属话轮，见 [`crate::timeline`]。
+    pub turn: u64,
+    /// 正在回应的那句话；冷场和手动救场为空。
     pub quote: String,
     pub tags: Vec<String>,
     pub similarity: u8,
@@ -57,6 +60,7 @@ pub struct Candidate {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScreenItem {
     pub id: u64,
+    pub turn: u64,
     pub kind: InteractionKind,
     pub audience_name: String,
     pub content: String,
@@ -79,7 +83,7 @@ pub struct Session {
     pub paused: bool,
 }
 
-/// 右栏提词。
+/// 主播提词。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prompter {
     pub stage: TopicStage,
@@ -114,6 +118,8 @@ struct Round {
     id: u64,
     started_at: u64,
     trigger: Trigger,
+    /// 正在回应的话轮；救场为 `None`，产出内容时再开新的话轮。
+    turn: Option<u64>,
     quote: String,
     topic_id: Option<String>,
     intents: Vec<Intent>,
@@ -128,6 +134,7 @@ pub struct LiveEngine {
 
     session: Option<Session>,
     context: ContextWindowState,
+    timeline: Timeline,
     planner: Planner,
     tally: Tally,
     pending: Vec<Candidate>,
@@ -174,6 +181,7 @@ impl LiveEngine {
             model_ready,
             session: None,
             context: ContextWindowState::default(),
+            timeline: Timeline::default(),
             planner: Planner::default(),
             tally: Tally::default(),
             pending: Vec::new(),
@@ -216,9 +224,9 @@ impl LiveEngine {
         self.session
     }
 
-    /// 新的在前。
-    pub fn events(&mut self, now: u64) -> Vec<ContextEvent> {
-        self.context.snapshot(now)
+    /// 本场话轮，新的在后。结束后保留到下次开播。
+    pub fn turns(&self) -> &[Turn] {
+        self.timeline.turns()
     }
 
     pub fn pending(&self) -> &[Candidate] {
@@ -334,6 +342,7 @@ impl LiveEngine {
             paused: false,
         });
         self.context.clear();
+        self.timeline = Timeline::default();
         self.planner = Planner::default();
         self.tally = Tally::default();
         self.screen.clear();
@@ -463,6 +472,11 @@ impl LiveEngine {
             },
             now,
         );
+        let kind = match source {
+            ContextSourceKind::EchoLive => TurnKind::EchoLive,
+            ContextSourceKind::Voice | ContextSourceKind::Vision => TurnKind::Voice,
+        };
+        self.timeline.open(kind, text.trim().to_string(), now);
         self.last_input_at = now;
     }
 
@@ -582,11 +596,16 @@ impl LiveEngine {
                 trigger: trigger.label(),
             }),
         });
+        let (turn, quote) = match trigger {
+            Trigger::Voice | Trigger::EchoLive => (self.timeline.last_input(), latest),
+            Trigger::Silence { .. } | Trigger::Rescue(_) => (None, String::new()),
+        };
         let round = Round {
             id,
             started_at: now,
             trigger,
-            quote: latest,
+            turn,
+            quote,
             topic_id: topic.map(|topic| topic.id),
             intents,
         };
@@ -650,7 +669,13 @@ impl LiveEngine {
     }
 
     fn accept_items(&mut self, round: &Round, items: Vec<Generated>, local: bool, now: u64) {
-        let demo = self.session.is_some_and(|session| session.demo);
+        if items.is_empty() {
+            return;
+        }
+        let turn = round.turn.unwrap_or_else(|| {
+            self.timeline
+                .open(TurnKind::Rescue, round.trigger.label(), now)
+        });
         for Generated {
             intent,
             content,
@@ -670,6 +695,7 @@ impl LiveEngine {
                 content,
                 amount,
                 trigger: round.trigger.label(),
+                turn,
                 quote: round.quote.clone(),
                 tags: review.tags,
                 similarity: review.similarity,
@@ -682,7 +708,7 @@ impl LiveEngine {
                 (None, OutputMode::PromptOnly) => (RecordStatus::Prompted, String::new()),
                 (None, _) => (RecordStatus::Pending, String::new()),
             };
-            self.record(&candidate, status, note, demo, now);
+            self.record(&candidate, status, note, now);
             if status == RecordStatus::Blocked {
                 self.tally.blocked += 1;
                 continue;
@@ -885,6 +911,7 @@ impl LiveEngine {
         }
         self.screen.push(ScreenItem {
             id: candidate.id,
+            turn: candidate.turn,
             kind: candidate.kind,
             audience_name: candidate.audience_name,
             content: candidate.content,
@@ -917,14 +944,10 @@ impl LiveEngine {
 
     // ---- 记录 ----
 
-    fn record(
-        &mut self,
-        candidate: &Candidate,
-        status: RecordStatus,
-        note: String,
-        demo: bool,
-        now: u64,
-    ) {
+    fn record(&mut self, candidate: &Candidate, status: RecordStatus, note: String, now: u64) {
+        let (session, demo) = self
+            .session
+            .map_or((0, false), |session| (session.started_at, session.demo));
         self.records.insert(
             0,
             GenerationRecord {
@@ -940,6 +963,9 @@ impl LiveEngine {
                 similarity: candidate.similarity,
                 note,
                 demo,
+                session,
+                turn: candidate.turn,
+                quote: candidate.quote.clone(),
             },
         );
         self.records.truncate(MAX_GENERATION_RECORDS);
@@ -1140,7 +1166,8 @@ mod tests {
         assert_eq!(engine.submit_echo_live("补充字幕", T0 + 10_000), None);
         assert!(
             engine
-                .events(T0 + 10_000)
+                .context
+                .snapshot(T0 + 10_000)
                 .iter()
                 .any(|event| event.content == "补充字幕")
         );
@@ -1198,6 +1225,7 @@ mod tests {
             id: 0,
             started_at: T0,
             trigger: Trigger::Voice,
+            turn: None,
             quote: String::new(),
             topic_id: None,
             intents: vec![intent.clone()],
@@ -1345,6 +1373,27 @@ mod tests {
         engine.end(T0 + 80_000);
         assert_eq!(engine.memory(), &empty_memory());
         assert!(!engine.take_unsaved().memory);
+    }
+
+    #[test]
+    fn output_knows_which_turn_it_answers() {
+        let mut engine = engine(false);
+        engine.submit_voice("今天先聊聊那张地图", T0);
+        let answer = engine.pending()[0].clone();
+        assert_eq!(engine.turns()[0].id, answer.turn);
+        assert_eq!(answer.quote, "今天先聊聊那张地图");
+        engine.adopt(answer.id, T0 + 1);
+        assert_eq!(engine.screen()[0].turn, answer.turn);
+
+        // 救场没有对应的话，自成一个话轮。
+        engine.rescue(Rescue::Question, T0 + 10_000);
+        let rescue = engine.turns().last().unwrap();
+        assert_eq!(rescue.kind, TurnKind::Rescue);
+        let line = engine.pending().last().unwrap();
+        assert_eq!((line.turn, line.quote.as_str()), (rescue.id, ""));
+
+        let record = &engine.records()[0];
+        assert_eq!((record.session, record.turn), (T0, rescue.id));
     }
 
     #[test]

@@ -225,6 +225,9 @@ mod tests {
         // 旧的生成记录搬到独立文件，示例记录不保留。
         assert_eq!(loaded.records.len(), 1);
         assert_eq!(loaded.records[0].id, "record-real");
+        // 当时还没有场次和话轮。
+        assert_eq!((loaded.records[0].session, loaded.records[0].turn), (0, 0));
+        assert!(loaded.records[0].quote.is_empty());
         // 示例画像被剔除，自己写入的事实保留，原文件有备份。
         assert!(loaded.memory.audience_profiles.is_empty());
         assert_eq!(loaded.memory.long_term_facts.len(), 1);

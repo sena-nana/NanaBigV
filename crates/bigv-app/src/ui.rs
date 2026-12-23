@@ -2,10 +2,10 @@
 
 use crate::model::{Msg, Removal};
 use bigv_core::config::{AppSettings, GenerationRecord, LiveAssistConfig, default_config};
-use bigv_core::context::ContextEvent;
 use bigv_core::engine::{Candidate, Prompter, ScreenItem, Session};
 use bigv_core::memory::{MemoryStoreSnapshot, MemoryWriteRecord, empty_memory};
 use bigv_core::provider::ProviderConfig;
+use bigv_core::timeline::Turn;
 use nana_ui::runtime::view::{Signal, signal};
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ pub struct Ui {
     pub elapsed: Signal<String>,
     pub silence: Signal<u64>,
     /// 新的在后。
-    pub events: Signal<Vec<ContextEvent>>,
+    pub turns: Signal<Vec<Turn>>,
     pub pending: Signal<Vec<Candidate>>,
     pub focused: Signal<Option<u64>>,
     pub rewriting: Signal<bool>,
@@ -88,7 +88,7 @@ impl Ui {
             session: signal(None),
             elapsed: signal(String::new()),
             silence: signal(0),
-            events: signal(vec![]),
+            turns: signal(vec![]),
             pending: signal(vec![]),
             focused: signal(None),
             rewriting: signal(false),

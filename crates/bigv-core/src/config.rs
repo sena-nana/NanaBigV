@@ -253,6 +253,15 @@ pub struct GenerationRecord {
     /// 演练数据，不参与记忆写回。
     #[serde(default)]
     pub demo: bool,
+    /// 所属场次的开播时间（毫秒）。旧记录没有，读作 0。
+    #[serde(default)]
+    pub session: u64,
+    /// 场次内的话轮序号。
+    #[serde(default)]
+    pub turn: u64,
+    /// 这条互动在回应的话；救场和旧记录为空。
+    #[serde(default)]
+    pub quote: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

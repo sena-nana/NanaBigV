@@ -28,8 +28,10 @@ crates/bigv-app/src/
 ├── app.rs                NanaUI 宿主接口：消息、定时唤醒、退出、主题
 ├── model.rs              应用状态：消息 → 引擎 / 后台任务 / 落盘 → 发布
 ├── ui.rs                 页面读取的信号
-├── shell.rs              导航、全局提示、确认框、快捷键，以及界面测试
-├── widgets.rs            共用表单行与小部件
+├── shell.rs              外壳、全局提示、确认框、快捷键，以及界面测试
+├── top_bar.rs            页面切换、直播状态和直播控制
+├── widgets.rs            页面骨架、表单行与小部件
+├── card_activation.rs    补上 NanaUI 可选卡片的点击处理
 └── pages/                直播、准备、复盘、设置
 ```
 

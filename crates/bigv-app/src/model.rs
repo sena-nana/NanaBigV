@@ -42,6 +42,9 @@ pub enum Msg {
     Rewrite(String),
     RememberAudience(u64),
 
+    /// 切到这份方案并开播。
+    StartWithPlan(String),
+
     EditConfig(Edit<LiveAssistConfig>),
     EditMemory(Edit<MemoryStoreSnapshot>),
     EditSettings(Edit<AppSettings>),
@@ -265,6 +268,13 @@ impl Model {
             }
             Msg::RememberAudience(id) => {
                 self.engine.remember_audience(id, now);
+            }
+
+            Msg::StartWithPlan(id) => {
+                self.engine
+                    .update_config(|config| config.current_plan_id = id);
+                self.engine.start(false, now);
+                self.page = Page::Live;
             }
 
             Msg::EditConfig(edit) => self.engine.update_config(edit),
@@ -533,8 +543,7 @@ impl Model {
                 duration_label(now.saturating_sub(session.started_at))
             }));
         ui.silence.set_if_changed(engine.silence_ms(now) / 1_000);
-        ui.events
-            .set_if_changed(engine.events(now).into_iter().rev().collect());
+        ui.turns.set_if_changed(engine.turns().to_vec());
         ui.pending.set_if_changed(engine.pending().to_vec());
         ui.screen.set_if_changed(engine.screen().to_vec());
         ui.suggestions
