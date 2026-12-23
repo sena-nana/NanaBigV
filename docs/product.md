@@ -1,6 +1,6 @@
 # 产品定位
 
-本文定义 NaNaBigV 的最终形态、用户故事和取舍，是[架构文档](/architecture)、[TODO](/todo) 和仓库根目录 `DESIGN.md` 的依据。这里写的是目标，现状见架构文档；两者的差距列在 TODO。
+本文定义 NaNaBigV 的最终形态、用户故事和取舍，是[架构文档](/architecture)、[TODO](/todo) 和仓库根目录 `DESIGN.md` 的依据。实现方式见架构文档，还没有实测的部分列在 TODO。
 
 ## 一句话
 

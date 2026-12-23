@@ -17,7 +17,7 @@ sudo apt-get install --no-install-recommends -y libasound2-dev libx11-dev libx11
 cargo run -p bigv-app
 ```
 
-没有模型时可以在直播台点“演练一遍”，用预设台词走完整流程。
+练习需要一个 OpenAI 兼容的模型，本地服务也可以；直播不需要模型就能打开。
 
 ## 结构
 
@@ -32,6 +32,7 @@ crates/bigv-app/src/
 ├── shell.rs              外壳、全局提示、确认框、快捷键，以及界面测试
 ├── voice.rs              主播语音的状态与后台线程
 ├── navigation.rs         直播台与管理界面里的位置
+├── hotkeys.rs            全局快捷键（仅 Windows）
 ├── theme.rs              深浅主题的颜色、圆角和阴影
 ├── widgets.rs            页面骨架、表单行与小部件
 ├── card_activation.rs    补上 NanaUI 可选卡片的点击处理
