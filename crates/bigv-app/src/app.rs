@@ -2,12 +2,12 @@
 
 use crate::model::{Model, Msg};
 use crate::shell::{self, Keys};
+use crate::theme;
 use crate::ui::{Sender, Ui};
 use bigv_core::clock::now_ms;
 use bigv_core::config::Appearance;
 use bigv_core::storage::Storage;
 use nana_ui::runtime::{CompiledTheme, FrameworkError};
-use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui::{
     ApplicationState, ApplicationWindow, NanaApplication, RoutedInput, RuntimeProgramContext,
     RuntimeProgramUpdate,
@@ -136,9 +136,6 @@ impl ApplicationState for App {
     }
 
     fn theme(&self) -> Arc<CompiledTheme> {
-        builtin_theme_arc(match self.model.settings().appearance {
-            Appearance::Dark => ThemeAppearance::Dark,
-            Appearance::Light => ThemeAppearance::Light,
-        })
+        theme::theme(self.model.settings().appearance == Appearance::Dark)
     }
 }

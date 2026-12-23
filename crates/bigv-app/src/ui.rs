@@ -1,6 +1,7 @@
 //! 界面读取的信号。只由 [`crate::model::Model::publish`] 写入；界面通过消息改变状态。
 
 use crate::model::{Msg, Removal};
+use crate::navigation::Page;
 use bigv_core::config::{AppSettings, GenerationRecord, LiveAssistConfig, default_config};
 use bigv_core::engine::{Candidate, Prompter, ScreenItem, Session};
 use bigv_core::memory::{MemoryStoreSnapshot, MemoryWriteRecord, empty_memory};
@@ -10,14 +11,6 @@ use nana_ui::runtime::view::{Signal, signal};
 use std::sync::Arc;
 
 pub type Sender = Arc<dyn Fn(Msg) + Send + Sync>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Live,
-    Prepare,
-    Review,
-    Settings,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Task<T> {

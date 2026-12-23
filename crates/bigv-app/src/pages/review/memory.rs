@@ -1,10 +1,11 @@
-//! 长期记忆：四层分开看，等待确认的单独一页。
+//! 长期记忆：四层分开看，等待确认的单独一栏。
 
 use crate::model::{Msg, Removal};
+use crate::navigation::{Layer, Page, Place};
 use crate::ui::Ui;
 use crate::widgets::{
-    action, block, body, col, grow_col, line_input, note, page_heading, paragraph, plate, press,
-    row_of, setting, tall, words,
+    action, block, body, col, grow_col, line_input, note, page, paragraph, plate, press, row_of,
+    setting, tall, words, wrapping,
 };
 use bigv_core::memory::{HostProfile, MemoryWriteRecord};
 use nana_ui::ButtonKind;
@@ -12,23 +13,14 @@ use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::LengthSpec;
 use nana_ui::runtime::TextSubmitted;
 use nana_ui::runtime::view::{
-    AnyView, EachExt, IntoView, WhenExt, button, computed, icon_button, settings_group, signal,
-    text_input,
+    AnyView, ChipElExt, EachExt, IntoView, WhenExt, button, chip, computed, icon_button,
+    settings_group, signal, text_input,
 };
 use nana_ui::theme::SpacingStep;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Layer {
-    Waiting,
-    Host,
-    Facts,
-    Audiences,
-    Recaps,
-}
-
 impl Layer {
-    pub const ALL: [Self; 5] = [
+    const ALL: [Self; 5] = [
         Self::Waiting,
         Self::Host,
         Self::Facts,
@@ -36,7 +28,7 @@ impl Layer {
         Self::Recaps,
     ];
 
-    pub fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Waiting => "等你确认",
             Self::Host => "主播设定",
@@ -56,8 +48,8 @@ impl Layer {
         }
     }
 
-    /// 目录右侧显示的条数。
-    pub fn count(self, ui: Ui) -> usize {
+    /// 分段标签上的条数。
+    fn count(self, ui: Ui) -> usize {
         match self {
             Self::Waiting => ui.quarantined.with(Vec::len),
             Self::Host => 0,
@@ -69,11 +61,9 @@ impl Layer {
 }
 
 pub fn view(ui: Ui, layer: Layer) -> AnyView {
-    let heading = page_heading(layer.label().to_string(), layer.summary().to_string(), ());
-    match layer {
-        Layer::Waiting => (heading, waiting(ui)).into_any(),
+    let content = match layer {
+        Layer::Waiting => waiting(ui).into_any(),
         Layer::Host => (
-            heading,
             host_profile(ui),
             block(
                 "补充",
@@ -87,34 +77,49 @@ pub fn view(ui: Ui, layer: Layer) -> AnyView {
             ),
         )
             .into_any(),
-        Layer::Facts => (
-            heading,
-            entries(
-                ui,
-                "长期互动事实",
-                "例如：每周五固定联动",
-                facts,
-                Some(Msg::AddFact),
-            ),
+        Layer::Facts => entries(
+            ui,
+            "长期互动事实",
+            "例如：每周五固定联动",
+            facts,
+            Some(Msg::AddFact),
         )
-            .into_any(),
-        Layer::Audiences => (
-            heading,
-            entries(
-                ui,
-                "观众画像",
-                "还没有熟客。直播时在时间线里点弹幕旁的“记为熟客”添加。",
-                audiences,
-                None,
-            ),
+        .into_any(),
+        Layer::Audiences => entries(
+            ui,
+            "观众画像",
+            "还没有熟客。直播时在时间线里点弹幕旁的“记为熟客”添加。",
+            audiences,
+            None,
         )
-            .into_any(),
-        Layer::Recaps => (
-            heading,
-            entries(ui, "场次摘要", "还没有结束过正式直播。", recaps, None),
-        )
-            .into_any(),
-    }
+        .into_any(),
+        Layer::Recaps => entries(ui, "场次摘要", "还没有结束过正式直播。", recaps, None).into_any(),
+    };
+    page(
+        "长期记忆".to_string(),
+        layer.summary().to_string(),
+        (),
+        (layers(ui, layer), content),
+    )
+    .into_any()
+}
+
+fn layers(ui: Ui, shown: Layer) -> impl IntoView {
+    let chips: Vec<_> = Layer::ALL
+        .into_iter()
+        .map(|layer| {
+            chip(Arc::<str>::from(layer.label()))
+                .bind(move |chip| {
+                    chip.selected = layer == shown;
+                    chip.label = match layer.count(ui) {
+                        0 => layer.label().into(),
+                        count => format!("{} {count}", layer.label()).into(),
+                    };
+                })
+                .on_activate(move || ui.send(Msg::Open(Page::Manage(Place::Memory(layer)))))
+        })
+        .collect();
+    wrapping(SpacingStep::Xs).children(chips)
 }
 
 fn waiting(ui: Ui) -> impl IntoView {

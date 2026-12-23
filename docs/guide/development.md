@@ -17,7 +17,7 @@ sudo apt-get install --no-install-recommends -y libx11-dev libx11-xcb-dev libxkb
 cargo run -p bigv-app
 ```
 
-没有模型时可以在直播页点“演练一遍”，用预设台词走完整流程。
+没有模型时可以在直播台点“演练一遍”，用预设台词走完整流程。
 
 ## 结构
 
@@ -29,10 +29,11 @@ crates/bigv-app/src/
 ├── model.rs              应用状态：消息 → 引擎 / 后台任务 / 落盘 → 发布
 ├── ui.rs                 页面读取的信号
 ├── shell.rs              外壳、全局提示、确认框、快捷键，以及界面测试
-├── top_bar.rs            页面切换、直播状态和直播控制
+├── navigation.rs         直播台与管理界面里的位置
+├── theme.rs              深浅主题的颜色、圆角和阴影
 ├── widgets.rs            页面骨架、表单行与小部件
 ├── card_activation.rs    补上 NanaUI 可选卡片的点击处理
-└── pages/                直播、准备、复盘、设置
+└── pages/                直播台 live/，管理界面 manage.rs 及其各页
 ```
 
 ## 验证
@@ -59,4 +60,4 @@ npm run dev
 
 ## 升级 NanaUI
 
-同时修改 `Cargo.toml` 里所有 NanaUI 条目的 `rev`，再更新锁文件。更新后确认 winit 版本与 NanaUI 自己的 `Cargo.lock` 一致，并在真实窗口里检查四个页面。
+同时修改 `Cargo.toml` 里所有 NanaUI 条目的 `rev`，再更新锁文件。更新后确认 winit 版本与 NanaUI 自己的 `Cargo.lock` 一致，并在真实窗口里检查直播台和管理界面。

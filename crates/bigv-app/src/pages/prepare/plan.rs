@@ -1,28 +1,30 @@
 //! 方案总览：这场播什么、谁来看、聊什么、不能提什么，一页看全。
 
-use super::{Place, add_group, add_topic, edit_plan, or_unnamed};
+use super::{add_group, add_topic, edit_plan, open, or_unnamed};
 use crate::model::{Msg, Removal};
+use crate::navigation::Place;
 use crate::ui::Ui;
 use crate::widgets::{
-    action, block, col, columns, grid, grow_col, labeled, line_input, note, page_heading, press,
-    row_of, section, styled, words,
+    action, block, col, grid, labeled, line_input, note, page, plate, press, row_of, section,
+    styled, words, wrapping,
 };
 use bigv_core::clock::now_ms;
 use bigv_core::config::{LiveAssistConfig, LivePlan, TopicStage};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
-    AnyView, EachExt, IntoView, Signal, button, computed, icon_button, status_badge, widget,
+    AnyView, ChipElExt, EachExt, IntoView, button, chip, computed, icon_button, widget,
 };
 use nana_ui::runtime::{
-    AlignSpec, InteractiveCard, LengthSpec, SemanticColorRole, Stack, StatusTone, Text,
+    AlignSpec, IconGlyph, InteractiveCard, LengthSpec, SemanticColorRole, Stack,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use std::sync::Arc;
 
 /// 以一份方案为底新建，省得重新勾选；没指定时用当前方案。
-pub fn duplicate(ui: Ui, place: Signal<Place>, from: Option<String>) {
+fn duplicate(ui: Ui, from: Option<String>) {
     let id = format!("plan-{}", now_ms());
-    place.set(Place::Plan(Some(id.clone())));
+    let place = Place::Plan(Some(id.clone()));
     ui.edit_config(move |config| {
         let source = config
             .plans
@@ -39,6 +41,7 @@ pub fn duplicate(ui: Ui, place: Signal<Place>, from: Option<String>) {
         };
         config.plans.push(plan);
     });
+    open(ui, place);
 }
 
 /// 可以勾选进方案的一项素材。
@@ -52,7 +55,7 @@ struct Pick {
 type Members = fn(&LivePlan) -> &Vec<String>;
 type MembersMut = fn(&mut LivePlan) -> &mut Vec<String>;
 
-pub fn view(ui: Ui, place: Signal<Place>, id: Option<&str>) -> AnyView {
+pub fn view(ui: Ui, id: Option<&str>) -> AnyView {
     let config = ui.config.get_untracked();
     let Some(plan) = config
         .plans
@@ -75,12 +78,13 @@ pub fn view(ui: Ui, place: Signal<Place>, id: Option<&str>) -> AnyView {
     let fill = Some(LengthSpec::Fill);
     let stages: Vec<_> = TopicStage::ALL
         .into_iter()
-        .map(|stage| stage_column(ui, place, id.clone(), stage))
+        .map(|stage| stage_column(ui, id.clone(), stage))
         .collect();
     let group_plan = id.clone();
-    (
-        heading(ui, place, id.clone()),
-        columns(4).children((
+    let (title, summary, tools) = heading(ui, id.clone());
+    let content = (
+        picker(ui, id.clone()),
+        plate().children(grid(150.0).children((
             labeled(
                 "方案名称",
                 line_input(plan.title, "例如：周五杂谈", set!(title)).width(fill),
@@ -97,13 +101,15 @@ pub fn view(ui: Ui, place: Signal<Place>, id: Option<&str>) -> AnyView {
                 "主播状态（弹幕会照顾到）",
                 line_input(plan.host_state, "例如：嗓子不舒服，少笑", set!(host_state)).width(fill),
             ),
-        )),
+        ))),
         col(SpacingStep::Md).children((
             row_of(SpacingStep::Sm).children((
                 section("谁来看"),
                 note("点卡片选择是否参与"),
                 widget(Stack::spacer()),
-                action("新建观众组").on_activate(move || add_group(ui, place, group_plan.clone())),
+                icon_button(icons::PLUS, "新建观众组")
+                    .compact(true)
+                    .on_activate(move || add_group(ui, group_plan.clone())),
             )),
             computed(move || {
                 ui.config.with(|config| {
@@ -127,37 +133,80 @@ pub fn view(ui: Ui, place: Signal<Place>, id: Option<&str>) -> AnyView {
                         pick,
                         |plan| &plan.audience_group_ids,
                         |plan| &mut plan.audience_group_ids,
-                        move || place.set(edit.clone()),
+                        move || open(ui, edit.clone()),
                     )
                 }
             })
-            .container(grid(200.0)),
+            .container(grid(180.0)),
         )),
         col(SpacingStep::Md).children((
             row_of(SpacingStep::Sm).children((section("聊什么"), note("按直播阶段给主播提词"))),
-            grid(170.0)
+            grid(150.0)
                 .bind(|grid| *grid = grid.clone().align(AlignSpec::Start))
                 .children(stages),
         )),
-        grid(320.0).children((
-            block(
+        grid(240.0).children((
+            plate().children(block(
                 "希望聊到",
                 words(&plan.focus_topics, "添加话题，回车确认", set!(focus_topics)),
-            ),
-            block(
+            )),
+            plate().children(block(
                 "不要提到（命中即拦截）",
                 words(
                     &plan.banned_topics,
                     "添加禁用词，回车确认",
                     set!(banned_topics),
                 ),
-            ),
+            )),
         )),
-    )
-        .into_any()
+    );
+    page(title, summary, tools, content).into_any()
 }
 
-fn heading(ui: Ui, place: Signal<Place>, id: String) -> impl IntoView {
+/// 所有方案排成一行，点一下换着看。
+fn picker(ui: Ui, shown: String) -> impl IntoView {
+    let plans = computed(move || {
+        ui.config.with(|config| {
+            let entry = |plan: &LivePlan| {
+                let current = plan.id == config.current_plan_id;
+                (plan.id.clone(), or_unnamed(&plan.title), current)
+            };
+            config.plans.iter().map(entry).collect::<Vec<_>>()
+        })
+    });
+    row_of(SpacingStep::Xs).children((
+        plans
+            .each(Clone::clone, move |(id, title, current)| {
+                let on = id == shown;
+                let label = if current {
+                    format!("{title} · 使用中")
+                } else {
+                    title
+                };
+                chip(Arc::<str>::from(label))
+                    .bind(move |chip| chip.selected = on)
+                    .on_activate(move || open(ui, Place::Plan(Some(id.clone()))))
+            })
+            .container(
+                wrapping(SpacingStep::Xs)
+                    .width(None::<LengthSpec>)
+                    .flex_shrink(Some(1.0)),
+            ),
+        icon_button(icons::PLUS, "新建方案")
+            .compact(true)
+            .on_activate(move || duplicate(ui, None)),
+    ))
+}
+
+/// 标题、一行概况和右侧操作。
+fn heading(
+    ui: Ui,
+    id: String,
+) -> (
+    impl Fn() -> String + Send + 'static,
+    impl Fn() -> String + Send + 'static,
+    impl IntoView,
+) {
     let find = {
         let id = id.clone();
         move |config: &LiveAssistConfig| config.plans.iter().find(|plan| plan.id == id).cloned()
@@ -195,18 +244,15 @@ fn heading(ui: Ui, place: Signal<Place>, id: String) -> impl IntoView {
         move || !idle() && !is_current()
     };
     let (start, switch, copy, remove) = (id.clone(), id.clone(), id.clone(), id);
-    page_heading(
+    (
         title,
         summary,
         row_of(SpacingStep::Sm).width(None::<LengthSpec>).children((
-            status_badge("使用中")
-                .tone(StatusTone::Success)
-                .visible(move || !idle() && is_current()),
             press(action("删除"), ui, move || {
                 Msg::AskRemoval(Removal::Plan(remove.clone()))
             })
             .visible(move || ui.config.with(|config| config.plans.len() > 1)),
-            action("复制").on_activate(move || duplicate(ui, place, Some(copy.clone()))),
+            action("复制").on_activate(move || duplicate(ui, Some(copy.clone()))),
             button("换成这个方案")
                 .kind(ButtonKind::Primary)
                 .on_activate(move || {
@@ -224,12 +270,7 @@ fn heading(ui: Ui, place: Signal<Place>, id: String) -> impl IntoView {
     )
 }
 
-fn stage_column(
-    ui: Ui,
-    place: Signal<Place>,
-    plan: String,
-    stage: TopicStage,
-) -> impl IntoView + use<> {
+fn stage_column(ui: Ui, plan: String, stage: TopicStage) -> impl IntoView + use<> {
     let topics = computed(move || {
         ui.config.with(|config| {
             let topics = config.topic_cards.iter();
@@ -250,7 +291,7 @@ fn stage_column(
             widget(Stack::spacer()),
             icon_button(icons::PLUS, "新建话题卡")
                 .compact(true)
-                .on_activate(move || add_topic(ui, place, plan.clone(), stage)),
+                .on_activate(move || add_topic(ui, plan.clone(), stage)),
         )),
         topics
             .each(Pick::clone, move |pick| {
@@ -261,7 +302,7 @@ fn stage_column(
                     pick,
                     |plan| &plan.topic_card_ids,
                     |plan| &mut plan.topic_card_ids,
-                    move || place.set(edit.clone()),
+                    move || open(ui, edit.clone()),
                 )
             })
             .gap(8.0),
@@ -302,40 +343,33 @@ fn pick_card(
             });
         })
         .children(
-            widget(
-                Stack::row(0.0)
-                    .width(LengthSpec::Fill)
-                    .grow(1.0)
-                    .gap_step(SpacingStep::Sm)
-                    .align(AlignSpec::Start),
-            )
-            .children((
-                grow_col(SpacingStep::Xxs).children((
+            col(SpacingStep::Xs).children((
+                row_of(SpacingStep::Sm).children((
+                    widget(IconGlyph::new(icons::CIRCLE).size(16.0)).bind(
+                        move |glyph: &mut IconGlyph| {
+                            let (icon, color) = if chosen.get() {
+                                (icons::CIRCLE_CHECK, SemanticColorRole::Accent)
+                            } else {
+                                (icons::CIRCLE, SemanticColorRole::Faint)
+                            };
+                            glyph.icon = icon;
+                            glyph.style.set_foreground(Some(color));
+                        },
+                    ),
                     styled(
                         pick.title,
                         TypeRole::Body,
                         TextWeight::Semibold,
                         SemanticColorRole::Text,
-                    ),
-                    note(pick.detail),
-                    styled(
-                        move || if chosen.get() { "已选" } else { "未选" }.to_string(),
-                        TypeRole::Meta,
-                        TextWeight::Medium,
-                        SemanticColorRole::Muted,
                     )
-                    .bind(move |text: &mut Text| {
-                        let color = if chosen.get() {
-                            SemanticColorRole::Accent
-                        } else {
-                            SemanticColorRole::Muted
-                        };
-                        *text = text.clone().color(color);
-                    }),
+                    .flex_grow(Some(1.0))
+                    .flex_shrink(Some(1.0))
+                    .min_width(Some(LengthSpec::Px(0.0))),
+                    icon_button(icons::PENCIL, "编辑")
+                        .compact(true)
+                        .on_activate(edit),
                 )),
-                icon_button(icons::PENCIL, "编辑")
-                    .compact(true)
-                    .on_activate(edit),
+                note(pick.detail),
             )),
         )
 }

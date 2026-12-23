@@ -1,6 +1,7 @@
 //! 应用状态：把界面消息变成引擎调用、后台任务和落盘，再把结果发布给界面。
 
-use crate::ui::{EchoStatus, Page, Sender, Task, Ui};
+use crate::navigation::Page;
+use crate::ui::{EchoStatus, Sender, Task, Ui};
 use bigv_core::clock::{date_time_label, duration_label, now_ms};
 use bigv_core::config::{AppSettings, LiveAssistConfig};
 use bigv_core::demo;
@@ -536,7 +537,7 @@ impl Model {
         self.settle_focus();
         let engine = &mut self.engine;
         let session = engine.session();
-        ui.page.set_if_changed(self.page);
+        ui.page.set_if_changed(self.page.clone());
         ui.session.set_if_changed(session);
         ui.elapsed
             .set_if_changed(session.map_or_else(String::new, |session| {

@@ -3,8 +3,9 @@
 pub mod app;
 mod card_activation;
 pub mod model;
+pub mod navigation;
 mod pages;
 pub mod shell;
-mod top_bar;
+mod theme;
 pub mod ui;
 mod widgets;

@@ -6,13 +6,13 @@ use nana_ui::ButtonKind;
 use nana_ui::core::shared::Shared;
 use nana_ui::runtime::view::{
     EachExt, El, GroupRow, IntoProp, IntoView, SettingsRowElExt, SliderElExt, StyledComponent,
-    button, chip, group_row_on_line, list_item, segmented, segmented_option, settings_row, signal,
+    button, chip, divider, group_row_on_line, segmented, segmented_option, settings_row, signal,
     slider, switch, text_input, widget,
 };
 use nana_ui::runtime::{
     AlignSpec, Button, DisplaySpec, GridRepeatAuto, GridTrack, GridTrackListUnsupported,
-    JustifySpec, LengthSpec, ListItem, RangeChanged, ScrollAxes, ScrollView, SemanticColorRole,
-    Stack, Text, TextArea, TextChanged, TextInput, TextSubmitted,
+    JustifySpec, LengthSpec, RangeChanged, ScrollAxes, ScrollView, SemanticColorRole, Stack, Text,
+    TextArea, TextChanged, TextInput, TextSubmitted,
 };
 use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole};
 use nana_ui::widgets::ChipDismissed;
@@ -60,7 +60,7 @@ pub fn grid(min: f32) -> El<Stack> {
             .with_layout(|layout| {
                 layout.display = Some(DisplaySpec::Grid);
                 layout.grid.columns_repeat = Some(Shared::new(GridRepeatAuto {
-                    kind: GridTrackListUnsupported::RepeatAutoFill,
+                    kind: GridTrackListUnsupported::RepeatAutoFit,
                     tracks: vec![GridTrack::MinMax {
                         min_px: min,
                         fr: 1.0,
@@ -70,15 +70,6 @@ pub fn grid(min: f32) -> El<Stack> {
                 }));
             }),
     )
-}
-
-/// 固定列数的等宽格子。
-pub fn columns(count: usize) -> El<Stack> {
-    grid(0.0).bind(move |stack: &mut Stack| {
-        let layout = stack.layout_mut();
-        layout.grid.columns_repeat = None;
-        layout.grid.columns = Some(vec![GridTrack::Fr(1.0); count]);
-    })
 }
 
 /// 放得下就排成一行，放不下就换行。
@@ -92,91 +83,60 @@ pub fn wrapping(gap: SpacingStep) -> El<Stack> {
     )
 }
 
-// ---- 页面骨架：左边目录，右边内容 ----
+// ---- 管理页骨架 ----
 
-const RAIL_WIDTH: f32 = 208.0;
+const HEADER_HEIGHT: f32 = 56.0;
 
-pub fn with_rail(rail: impl IntoView, content: impl IntoView) -> impl IntoView {
-    widget(Stack::fill_row(0.0).min_height(LengthSpec::Px(0.0))).children((
-        widget(
-            Stack::column(0.0)
-                .width(LengthSpec::Px(RAIL_WIDTH))
-                .height(LengthSpec::Fill)
-                .min_height(LengthSpec::Px(0.0))
-                .shrink(0.0)
-                .surface(SemanticColorRole::Surface),
-        )
-        .children(scroll(
-            widget(
-                Stack::column(0.0)
-                    .width(LengthSpec::Fill)
-                    .gap_step(SpacingStep::Xxxl)
-                    .padding_step(SpacingStep::Lg, SpacingStep::Xxl),
-            )
-            .children(rail),
-        )),
-        content,
-    ))
-}
-
-/// 目录里的一组，标题右侧可放“新建”。
-pub fn rail_group(title: &str, tool: impl IntoView, rows: impl IntoView) -> impl IntoView {
-    col(SpacingStep::Xs).children((
-        widget(
-            Stack::row(0.0)
-                .width(LengthSpec::Fill)
-                .align(AlignSpec::Center)
-                .padding_xy(8.0, 0.0),
-        )
-        .children((section(title.to_string()).flex_grow(Some(1.0)), tool)),
-        rows,
-    ))
-}
-
-pub fn rail_row(
-    label: impl IntoProp<String>,
-    detail: impl IntoProp<String>,
-    selected: impl Fn() -> bool + Send + 'static,
-    choose: impl Fn() + Send + Sync + 'static,
-) -> El<ListItem> {
-    list_item("")
-        .label(label)
-        .detail(detail)
-        .selected(selected)
-        .on_activate(choose)
-}
-
-/// 右侧内容页：统一的边距、限宽和滚动。
-pub fn page(content: impl IntoView) -> impl IntoView {
-    scroll(
-        widget(
-            Stack::column(0.0)
-                .width(LengthSpec::Fill)
-                .max_width(1080.0)
-                .gap_step(SpacingRole::GroupInPage)
-                .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl),
-        )
-        .children(content),
-    )
-}
-
-/// 页面标题、一句说明和右侧操作。
-pub fn page_heading(
+/// 固定的标题栏，下面是限宽、可滚动的内容。
+pub fn page(
     title: impl IntoProp<String>,
     summary: impl IntoProp<String>,
     tools: impl IntoView,
+    content: impl IntoView,
 ) -> impl IntoView {
-    row_of(SpacingStep::Md).children((
-        grow_col(SpacingStep::Xxs).children((
+    widget(
+        Stack::column(0.0)
+            .height(LengthSpec::Fill)
+            .grow(1.0)
+            .shrink(1.0)
+            .min_width(LengthSpec::Px(0.0))
+            .min_height(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::row(0.0)
+                .width(LengthSpec::Fill)
+                .height(LengthSpec::Px(HEADER_HEIGHT))
+                .shrink(0.0)
+                .gap_step(SpacingStep::Sm)
+                .align(AlignSpec::Center)
+                .surface(SemanticColorRole::Surface)
+                .padding_step(SpacingStep::Xxxl, SpacingStep::Md),
+        )
+        .children((
             styled(
                 title,
-                TypeRole::Display,
-                TextWeight::Bold,
+                TypeRole::Heading,
+                TextWeight::Semibold,
                 SemanticColorRole::Text,
-            ),
-            note(summary),
+            )
+            .bind(|text: &mut Text| *text = text.clone().truncating())
+            .flex_grow(Some(1.0))
+            .flex_shrink(Some(1.0))
+            .min_width(Some(LengthSpec::Px(0.0))),
+            tools,
         )),
-        tools,
+        divider(),
+        scroll(
+            widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .max_width(1080.0)
+                    .gap_step(SpacingRole::GroupInPage)
+                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xxl),
+            )
+            .children((note(summary), content)),
+        ),
     ))
 }
 
@@ -185,27 +145,25 @@ pub fn block(title: impl IntoProp<String>, content: impl IntoView) -> impl IntoV
     col(SpacingStep::Md).children((section(title), content))
 }
 
-/// 列表里一条带底色的内容。
+/// 抬起在页面底色上的一块内容。
 pub fn plate() -> El<Stack> {
     widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .shrink(0.0)
-            .padding_step(SpacingStep::Xl, SpacingStep::Md)
+            .padding_step(SpacingStep::Xl, SpacingStep::Lg)
             .surface(SemanticColorRole::Surface)
-            .radius(RadiusTier::Md),
+            .border(SemanticColorRole::BorderSoft, 1.0)
+            .radius(RadiusTier::Lg),
     )
 }
 
 /// 用名字首字代表一位观众；熟客用强调色。
 pub fn avatar(name: &str, regular: bool) -> impl IntoView + use<> {
     let (fill, color) = if regular {
-        (
-            SemanticColorRole::AccentSoft,
-            SemanticColorRole::AccentOnSoft,
-        )
+        (SemanticColorRole::Accent, SemanticColorRole::AccentText)
     } else {
-        (SemanticColorRole::Active, SemanticColorRole::Muted)
+        (SemanticColorRole::Selected, SemanticColorRole::AccentOnSoft)
     };
     let initial = name.chars().next().map(String::from).unwrap_or_default();
     widget(
@@ -221,7 +179,7 @@ pub fn avatar(name: &str, regular: bool) -> impl IntoView + use<> {
     .children(styled(initial, TypeRole::Hint, TextWeight::Semibold, color))
 }
 
-const AVATAR: f32 = 22.0;
+const AVATAR: f32 = 24.0;
 
 /// 占满剩余高度的纵向滚动区。
 pub fn scroll(content: impl IntoView) -> impl IntoView {

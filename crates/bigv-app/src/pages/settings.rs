@@ -1,17 +1,14 @@
-//! 设置：左边分类，右边一次只看一类。
+//! 跨方案共用的设置，每类一页。
 
 use crate::model::Msg;
 use crate::ui::{EchoStatus, Task, Ui};
-use crate::widgets::{
-    action, choices, line_input, note, page, page_heading, press, rail_group, rail_row, row_of,
-    setting, toggle, with_rail,
-};
+use crate::widgets::{action, choices, line_input, note, page, press, row_of, setting, toggle};
 use bigv_core::config::{Appearance, LiveAssistConfig, OutputMode, Toggle};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
-    GroupRow, IntoView, button, callout, column, dynamic, path_text, select, settings_group,
-    signal, text_input, widget,
+    AnyView, GroupRow, IntoView, button, callout, path_text, select, settings_group, signal,
+    text_input, widget,
 };
 use nana_ui::runtime::{
     LengthSpec, NumberChanged, NumberInput, SelectOption, Stack, StatusTone, TextChanged, TextInput,
@@ -19,77 +16,51 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Section {
-    Model,
-    Output,
-    Safety,
-    EchoLive,
-    Other,
+pub fn model(ui: Ui) -> AnyView {
+    form("生成模型", "写弹幕用的模型。", provider(ui))
 }
 
-const SECTIONS: [(Section, &str, &str); 5] = [
-    (Section::Model, "生成模型", "写弹幕用的模型。"),
-    (
-        Section::Output,
-        "输出与节奏",
-        "多久说一次、说多少、怎么上屏。",
-    ),
-    (
-        Section::Safety,
+pub fn output(ui: Ui) -> AnyView {
+    form("输出与节奏", "多久说一次、说多少、怎么上屏。", pacing(ui))
+}
+
+pub fn safety(ui: Ui) -> AnyView {
+    form(
         "安全与质量",
         "按本地词表拦截，同时写进给模型的要求；含蓄的表达仍可能漏过，请以人工审核为准。",
-    ),
-    (
-        Section::EchoLive,
-        "Echo-Live",
-        "接收主播打字的内容，补充主播语音。",
-    ),
-    (Section::Other, "外观与数据", "主题、演练和本机数据。"),
-];
-
-pub fn view(ui: Ui) -> impl IntoView {
-    let shown = signal(Section::Model);
-    let rows: Vec<_> = SECTIONS
-        .into_iter()
-        .map(|(section, label, _)| {
-            rail_row(
-                label.to_string(),
-                String::new(),
-                move || shown.get() == section,
-                move || shown.set(section),
-            )
-        })
-        .collect();
-    with_rail(
-        rail_group("设置", (), column().gap(2.0).children(rows)),
-        dynamic(shown, move |shown| {
-            let (_, title, summary) = SECTIONS
-                .into_iter()
-                .find(|(section, _, _)| section == shown)
-                .unwrap_or(SECTIONS[0]);
-            let content = match shown {
-                Section::Model => model(ui).into_any(),
-                Section::Output => output(ui).into_any(),
-                Section::Safety => safety(ui).into_any(),
-                Section::EchoLive => echo_live(ui).into_any(),
-                Section::Other => other(ui).into_any(),
-            };
-            page((
-                page_heading(title.to_string(), summary.to_string(), ()),
-                widget(
-                    Stack::column(0.0)
-                        .gap_step(SpacingRole::GroupInPage)
-                        .width(LengthSpec::Fill)
-                        .max_width(760.0),
-                )
-                .children(content),
-            ))
-        }),
+        rules(ui),
     )
 }
 
-fn safety(ui: Ui) -> impl IntoView {
+pub fn echo_live(ui: Ui) -> AnyView {
+    form(
+        "Echo-Live",
+        "接收主播打字的内容，补充主播语音。",
+        connection(ui),
+    )
+}
+
+pub fn general(ui: Ui) -> AnyView {
+    form("外观与数据", "主题、演练和本机数据。", application(ui))
+}
+
+fn form(title: &str, summary: &str, content: impl IntoView) -> AnyView {
+    page(
+        title.to_string(),
+        summary.to_string(),
+        (),
+        widget(
+            Stack::column(0.0)
+                .gap_step(SpacingRole::GroupInPage)
+                .width(LengthSpec::Fill)
+                .max_width(720.0),
+        )
+        .children(content),
+    )
+    .into_any()
+}
+
+fn rules(ui: Ui) -> impl IntoView {
     (
         switches(
             ui,
@@ -106,7 +77,7 @@ fn safety(ui: Ui) -> impl IntoView {
     )
 }
 
-fn model(ui: Ui) -> impl IntoView {
+fn provider(ui: Ui) -> impl IntoView {
     let provider = ui.provider.get_untracked();
     let key = signal(provider.api_key.clone());
     let model = signal(provider.model.clone());
@@ -245,20 +216,23 @@ fn number(
     )
 }
 
-fn output(ui: Ui) -> impl IntoView {
+fn pacing(ui: Ui) -> impl IntoView {
     let safety = ui.config.with_untracked(|config| config.safety.clone());
-    settings_group(
-        None,
-        vec![
-            setting(
-                "输出方式",
-                "自动上屏时，有风险标签和模拟付费的仍要人工审核",
-                choices(
-                    &OutputMode::ALL.map(|mode| (mode, mode.label())),
-                    move || ui.config.with(|config| config.safety.output_mode),
-                    move |mode| ui.edit_config(move |config| config.safety.output_mode = mode),
-                ),
+    let screen = settings_group(
+        Some("上屏".into()),
+        vec![setting(
+            "输出方式",
+            "自动上屏时，有风险标签和模拟付费的仍要人工审核",
+            choices(
+                &OutputMode::ALL.map(|mode| (mode, mode.label())),
+                move || ui.config.with(|config| config.safety.output_mode),
+                move |mode| ui.edit_config(move |config| config.safety.output_mode = mode),
             ),
+        )],
+    );
+    let pace = settings_group(
+        Some("节奏".into()),
+        vec![
             number(
                 ui,
                 "每分钟最多生成",
@@ -286,6 +260,11 @@ fn output(ui: Ui) -> impl IntoView {
                 (0.0, 300.0),
                 |config, value| config.safety.silence_trigger_seconds = value,
             ),
+        ],
+    );
+    let paid = settings_group(
+        Some("模拟付费互动".into()),
+        vec![
             toggle(
                 "模拟礼物",
                 "",
@@ -305,7 +284,8 @@ fn output(ui: Ui) -> impl IntoView {
                 move |on| ui.edit_config(move |config| config.safety.channels.membership = on),
             ),
         ],
-    )
+    );
+    (screen, pace, paid)
 }
 
 fn switches(
@@ -346,7 +326,7 @@ fn switches(
     settings_group(Some(title.into()), rows)
 }
 
-fn echo_live(ui: Ui) -> impl IntoView {
+fn connection(ui: Ui) -> impl IntoView {
     let settings = ui.settings.get_untracked();
     let open = move || {
         matches!(
@@ -395,7 +375,7 @@ fn echo_live(ui: Ui) -> impl IntoView {
     )))
 }
 
-fn other(ui: Ui) -> impl IntoView {
+fn application(ui: Ui) -> impl IntoView {
     settings_group(
         None,
         vec![

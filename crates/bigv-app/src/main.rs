@@ -21,8 +21,8 @@ fn main() -> Result<(), HostedRunError> {
         .diagnostics(DiagnosticsConfig::default())
         .run::<RuntimeApplication<App>>(
             WindowDescriptor::new("NaNaBigV")
-                .initial_size(1200.0, 800.0)
-                .minimum_size(960.0, 600.0)
+                .initial_size(760.0, 840.0)
+                .minimum_size(720.0, 600.0)
                 .persist_key("main"),
         )
 }

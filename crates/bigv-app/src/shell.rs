@@ -1,13 +1,15 @@
-//! 应用外壳：页面切换、全局提示、确认框和快捷键。
+//! 应用外壳：直播台与管理界面的切换、全局提示、确认框和快捷键。
 
 use crate::card_activation::CardActivation;
 use crate::model::Msg;
+use crate::navigation::Page;
 use crate::pages;
-use crate::top_bar;
-use crate::ui::{Page, Sender, Ui};
+use crate::ui::{Sender, Ui};
 use crate::widgets::press;
 use nana_ui::icons_tabler as icons;
-use nana_ui::runtime::view::{IntoView, button, callout, column, divider, dynamic, signal, widget};
+use nana_ui::runtime::view::{
+    IntoView, button, callout, column, computed, dynamic, signal, widget,
+};
 use nana_ui::runtime::{
     ActionDescriptor, ActionRegistry, AppContext, CONTEXT_MODAL, CONTEXT_TEXT_INPUT,
     CapturedStroke, ConfirmDialog, ConfirmIntent, ContextPredicate, DialogToggled, DocumentId,
@@ -37,15 +39,15 @@ pub fn mount(
 }
 
 fn root(ui: Ui) -> impl IntoView {
+    let live = computed(move || ui.page.with(|page| *page == Page::Live));
     widget(Stack::fill_column(0.0).surface(SemanticColorRole::Background)).children((
-        top_bar::view(ui),
-        divider(),
         problem_banner(ui),
-        dynamic(ui.page, move |page| match page {
-            Page::Live => pages::live::view(ui).into_any(),
-            Page::Prepare => pages::prepare::view(ui).into_any(),
-            Page::Review => pages::review::view(ui).into_any(),
-            Page::Settings => pages::settings::view(ui).into_any(),
+        dynamic(live, move |live| {
+            if *live {
+                pages::live::view(ui).into_any()
+            } else {
+                pages::manage::view(ui).into_any()
+            }
         }),
         removal_dialog(ui),
     ))
@@ -111,7 +113,7 @@ fn removal_dialog(ui: Ui) -> impl IntoView {
     )
 }
 
-/// 直播页快捷键。输入框获得焦点时，单键不生效。
+/// 直播台快捷键。输入框获得焦点时，单键不生效。
 pub struct Keys {
     ui: Ui,
     document: DocumentId,
@@ -192,6 +194,7 @@ impl Keys {
 mod tests {
     use super::*;
     use crate::model::{Model, Removal};
+    use crate::navigation::{Layer, Place};
     use bigv_core::storage::Storage;
     use nana_ui::NanaTextShaper;
     use nana_ui::runtime::LayoutViewport;
@@ -258,7 +261,7 @@ mod tests {
             for _ in 0..3 {
                 self.document.context_mut().flush_reactive().unwrap();
                 self.document
-                    .flush(LayoutViewport::new(960.0, 600.0), &mut self.shaper)
+                    .flush(LayoutViewport::new(720.0, 600.0), &mut self.shaper)
                     .unwrap();
             }
         }
@@ -269,8 +272,25 @@ mod tests {
         let mut bench = Bench::new("pages", 9001);
         bench.send(Msg::Voice("这关我卡了两个小时".into()), T0);
         assert!(!bench.ui.pending.get_untracked().is_empty());
-        for page in [Page::Prepare, Page::Review, Page::Settings, Page::Live] {
-            bench.send(Msg::Open(page), T0);
+        let places = [
+            Place::Plan(None),
+            Place::Groups(None),
+            Place::Topics(None),
+            Place::Script,
+            Place::Session(None),
+            Place::Memory(Layer::Waiting),
+            Place::Memory(Layer::Host),
+            Place::Memory(Layer::Facts),
+            Place::Memory(Layer::Audiences),
+            Place::Memory(Layer::Recaps),
+            Place::Model,
+            Place::Output,
+            Place::Safety,
+            Place::EchoLive,
+            Place::General,
+        ];
+        for page in places.map(Page::Manage).into_iter().chain([Page::Live]) {
+            bench.send(Msg::Open(page.clone()), T0);
             assert_eq!(bench.ui.page.get_untracked(), page);
         }
     }
@@ -296,7 +316,7 @@ mod tests {
             config.plans.push(plan);
         });
         bench.receive(T0);
-        bench.send(Msg::Open(Page::Prepare), T0);
+        bench.send(Msg::Open(Page::Manage(Place::Plan(None))), T0);
         bench.send(Msg::StartWithPlan("second".into()), T0);
         assert_eq!(bench.ui.config.get_untracked().current_plan_id, "second");
         assert_eq!(bench.ui.page.get_untracked(), Page::Live);

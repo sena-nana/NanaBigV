@@ -1,25 +1,30 @@
 //! 一场直播的互动记录，按话轮排开。
 
 use crate::model::{Msg, Removal};
+use crate::navigation::{Page, Place};
 use crate::ui::Ui;
 use crate::widgets::{
-    action, avatar, body, choices, col, grow_col, note, page_heading, press, row_of, styled,
+    action, avatar, body, choices, col, grow_col, note, page, plate, press, row_of, styled,
 };
 use bigv_core::clock::session_label;
 use bigv_core::config::{GenerationRecord, RecordStatus};
 use bigv_core::planner::InteractionKind;
 use nana_ui::runtime::view::{
-    AnyView, EachExt, IntoView, WhenExt, computed, empty_state, signal, status_badge, widget,
+    AnyView, EachExt, IntoView, WhenExt, computed, empty_state, select, signal, status_badge,
+    widget,
 };
-use nana_ui::runtime::{AlignSpec, LengthSpec, SemanticColorRole, Stack, StatusTone};
+use nana_ui::runtime::{
+    AlignSpec, LengthSpec, SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone,
+};
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct SessionSummary {
+struct SessionSummary {
     /// 开播时间；旧记录没有场次，都归在 0。
-    pub id: u64,
-    pub name: String,
-    pub total: usize,
+    id: u64,
+    name: String,
+    total: usize,
     shown: usize,
     rewritten: usize,
     ignored: usize,
@@ -27,7 +32,7 @@ pub struct SessionSummary {
 }
 
 /// 最近的场次在前。
-pub fn summarize(records: &[GenerationRecord]) -> Vec<SessionSummary> {
+fn summarize(records: &[GenerationRecord]) -> Vec<SessionSummary> {
     let mut sessions: Vec<SessionSummary> = Vec::new();
     for record in records {
         let index = sessions
@@ -129,85 +134,105 @@ fn group(records: &[GenerationRecord], session: u64, filter: Filter) -> Vec<Grou
 
 pub fn view(ui: Ui, id: Option<u64>) -> AnyView {
     let Some(id) = id else {
-        return empty_state("还没有互动记录")
-            .message("直播中生成的每条互动都会按场次留在这里，最多保留 200 条。".to_string())
-            .into_any();
+        return page(
+            "场次".to_string(),
+            String::new(),
+            (),
+            empty_state("还没有互动记录")
+                .message("直播中生成的每条互动都会按场次留在这里，最多保留 200 条。".to_string()),
+        )
+        .into_any();
     };
     let filter = signal(Filter::All);
-    let summary = computed(move || {
-        let sessions = ui.records.with(|records| summarize(records));
-        sessions.into_iter().find(|session| session.id == id)
-    });
+    let sessions = computed(move || ui.records.with(|records| summarize(records)));
+    let summary = move || {
+        sessions.with(|sessions| {
+            let session = sessions.iter().find(|session| session.id == id);
+            session.map_or_else(String::new, |session| {
+                format!(
+                    "上屏 {} 条（改写 {}）· 忽略 {} · 拦截 {}",
+                    session.shown, session.rewritten, session.ignored, session.blocked
+                )
+            })
+        })
+    };
     let groups = computed(move || ui.records.with(|records| group(records, id, filter.get())));
-    (
-        page_heading(
-            move || {
-                summary
-                    .get()
-                    .map(|session| session.name)
-                    .unwrap_or_default()
-            },
-            move || {
-                summary.with(|summary| {
-                    summary.as_ref().map_or_else(String::new, |session| {
-                        format!(
-                            "上屏 {} 条（改写 {}）· 忽略 {} · 拦截 {}",
-                            session.shown, session.rewritten, session.ignored, session.blocked
-                        )
-                    })
-                })
-            },
-            press(action("清空全部记录"), ui, || {
-                Msg::AskRemoval(Removal::Records)
-            }),
+    let picker = select()
+        .label(Some(Arc::from("选择场次")))
+        .options(move || {
+            sessions.with(|sessions| {
+                let option = |session: &SessionSummary| {
+                    let label = format!("{} · {} 条", session.name, session.total);
+                    SelectOption::new(session.id.to_string(), label)
+                };
+                sessions.iter().map(option).collect::<Vec<_>>()
+            })
+        })
+        .model(signal(Some(Arc::<str>::from(id.to_string()))))
+        .on(move |event: &SelectChanged| {
+            if let Ok(id) = event.value.parse() {
+                ui.send(Msg::Open(Page::Manage(Place::Session(Some(id)))));
+            }
+        })
+        .width(Some(LengthSpec::Px(200.0)));
+    page(
+        "场次".to_string(),
+        summary,
+        (
+            picker,
+            press(action("清空"), ui, || Msg::AskRemoval(Removal::Records)),
         ),
-        choices(
-            &[
-                (Filter::All, "全部"),
-                (Filter::Shown, "已上屏"),
-                (Filter::Ignored, "已忽略"),
-                (Filter::Blocked, "已拦截"),
-            ],
-            move || filter.get(),
-            move |next| filter.set(next),
+        (
+            row_of(SpacingStep::Sm).children(choices(
+                &[
+                    (Filter::All, "全部"),
+                    (Filter::Shown, "已上屏"),
+                    (Filter::Ignored, "已忽略"),
+                    (Filter::Blocked, "已拦截"),
+                ],
+                move || filter.get(),
+                move |next| filter.set(next),
+            )),
+            (move || groups.with(Vec::is_empty)).then_show(|| note("这一类没有记录。")),
+            groups
+                .each(
+                    |group| {
+                        let ids = group.records.iter();
+                        ids.map(|record| (record.id.clone(), record.status.label()))
+                            .collect::<Vec<_>>()
+                    },
+                    |group| group_view(&group),
+                )
+                .gap(12.0),
         ),
-        (move || groups.with(Vec::is_empty)).then_show(|| note("这一类没有记录。")),
-        groups
-            .each(
-                |group| {
-                    let ids = group.records.iter();
-                    ids.map(|record| (record.id.clone(), record.status.label()))
-                        .collect::<Vec<_>>()
-                },
-                |group| group_view(&group),
-            )
-            .gap(26.0),
     )
-        .into_any()
+    .into_any()
 }
 
 fn group_view(group: &Group) -> impl IntoView + use<> {
     let rows: Vec<_> = group.records.iter().map(record_row).collect();
-    widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Fill)
-            .gap_step(SpacingStep::Lg)
-            .align(AlignSpec::Start),
-    )
-    .children((
-        note(group.at.clone())
-            .min_width(Some(LengthSpec::Px(44.0)))
-            .flex_shrink(Some(0.0)),
-        grow_col(SpacingStep::Md).children((
-            styled(
-                group.heading.clone(),
-                TypeRole::CardTitle,
-                TextWeight::Semibold,
-                SemanticColorRole::Text,
-            ),
-            col(SpacingStep::Md).children(rows),
+    plate().children(
+        widget(
+            Stack::row(0.0)
+                .width(LengthSpec::Fill)
+                .gap_step(SpacingStep::Lg)
+                .align(AlignSpec::Start),
+        )
+        .children((
+            note(group.at.clone())
+                .min_width(Some(LengthSpec::Px(44.0)))
+                .flex_shrink(Some(0.0)),
+            grow_col(SpacingStep::Md).children((
+                styled(
+                    group.heading.clone(),
+                    TypeRole::CardTitle,
+                    TextWeight::Semibold,
+                    SemanticColorRole::Text,
+                ),
+                col(SpacingStep::Md).children(rows),
+            )),
         )),
-    ))
+    )
 }
 
 fn record_row(record: &GenerationRecord) -> impl IntoView + use<> {

@@ -1,26 +1,27 @@
-//! 时间线：每句话一段，上屏的弹幕挂在它回应的那句下面。
+//! 时间线：主播的话靠右，上屏的弹幕靠左，挂在它回应的那句下面。提词在最上方。
 
-use super::{avatar, paid_badge};
+use super::{centered, paid_badge};
 use crate::model::Msg;
-use crate::ui::{EchoStatus, Page, Ui};
-use crate::widgets::{action, body, grow_col, note, press, row_of, styled};
+use crate::navigation::{Page, Place};
+use crate::ui::Ui;
+use crate::widgets::{action, avatar, body, col, note, press, row_of, styled};
 use bigv_core::clock::time_label;
 use bigv_core::engine::ScreenItem;
 use bigv_core::timeline::{Turn, TurnKind};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
-    EachExt, IntoView, WhenExt, button, computed, divider, dynamic, icon_button, spinner,
-    status_badge, widget,
+    EachExt, IntoView, WhenExt, button, computed, divider, dynamic, icon_button, status_badge,
+    widget,
 };
 use nana_ui::runtime::{
-    AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, StatusTone, TextInput, TextSubmitted,
+    AlignSpec, Button, ControlSize, IconGlyph, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
+    SemanticColorRole, Stack, StatusTone,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
-use std::sync::Arc;
+use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
 
-const TIME_WIDTH: f32 = 44.0;
+/// 主播的话最宽到这里再换行，左侧始终留出空白，与弹幕区分开。
+const BUBBLE: f32 = 520.0;
 
 pub fn view(ui: Ui) -> impl IntoView {
     let turns = computed(move || {
@@ -31,61 +32,59 @@ pub fn view(ui: Ui) -> impl IntoView {
                 || ui
                     .screen
                     .with(|items| items.iter().any(|item| item.turn == turn.id))
-                || ui
-                    .pending
-                    .with(|items| items.iter().any(|item| item.turn == turn.id))
         });
         turns
     });
     let empty = computed(move || turns.with(Vec::is_empty));
-    widget(Stack::fill_column(0.0).min_height(LengthSpec::Px(0.0))).children((
-        prompter(ui),
-        divider(),
-        dynamic(empty, move |empty| {
-            if *empty {
-                return welcome(ui).into_any();
-            }
-            let content = widget(
-                Stack::column(0.0)
-                    .width(LengthSpec::Fill)
-                    .min_height(LengthSpec::Percent(100.0))
-                    .justify(JustifySpec::End)
-                    .padding_step(SpacingStep::Xxxl, SpacingStep::Xxl),
-            );
-            widget(ScrollView::fill(ScrollAxes::Vertical).follow_end(true))
-                .children(
-                    content.children(
+    dynamic(empty, move |empty| {
+        if *empty {
+            return welcome(ui).into_any();
+        }
+        widget(ScrollView::fill(ScrollAxes::Vertical).follow_end(true))
+            .children(
+                widget(
+                    Stack::column(0.0)
+                        .width(LengthSpec::Fill)
+                        .min_height(LengthSpec::Percent(100.0))
+                        .justify(JustifySpec::End),
+                )
+                .children(centered(
+                    widget(
+                        Stack::column(0.0)
+                            .width(LengthSpec::Fill)
+                            .padding_step(SpacingStep::Xxxl, SpacingStep::Xl),
+                    )
+                    .children(
                         turns
                             .each(|turn| turn.id, move |turn| turn_view(ui, turn))
-                            .gap(26.0),
+                            .gap(20.0),
                     ),
-                )
-                .into_any()
-        }),
-        composer(ui),
-    ))
+                )),
+            )
+            .into_any()
+    })
 }
 
 // ---- 提词 ----
 
-fn prompter(ui: Ui) -> impl IntoView {
+pub fn prompter(ui: Ui) -> impl IntoView {
     let strip = || {
         widget(
             Stack::row(0.0)
                 .width(LengthSpec::Fill)
-                .shrink(0.0)
-                .gap_step(SpacingStep::Lg)
+                .gap_step(SpacingStep::Md)
                 .align(AlignSpec::Center)
-                .padding_step(SpacingStep::Xxxl, SpacingStep::Lg)
-                .surface(SemanticColorRole::Surface),
+                .padding_step(SpacingStep::Xl, SpacingStep::Sm),
         )
     };
-    dynamic(ui.prompter, move |prompter| {
+    let content = dynamic(ui.prompter, move |prompter| {
         let Some(prompter) = prompter.clone() else {
             return strip()
                 .children((
                     note("当前方案没有选话题卡，暂无提词。").flex_grow(Some(1.0)),
-                    press(action("去准备"), ui, || Msg::Open(Page::Prepare)),
+                    press(action("去选话题卡"), ui, || {
+                        Msg::Open(Page::Manage(Place::Plan(None)))
+                    }),
                 ))
                 .into_any();
         };
@@ -93,30 +92,25 @@ fn prompter(ui: Ui) -> impl IntoView {
         if !prompter.avoid.is_empty() {
             hint.push_str(&format!("（不宜：{}）", prompter.avoid.join("、")));
         }
-        let others = prompter.others;
         strip()
             .children((
-                grow_col(SpacingStep::Xs).children((
-                    row_of(SpacingStep::Md).children((
-                        status_badge(Arc::<str>::from(format!(
-                            "提词 · {}",
-                            prompter.stage.label()
-                        )))
-                        .tone(StatusTone::Info),
-                        styled(
-                            prompter.title,
-                            TypeRole::CardTitle,
-                            TextWeight::Bold,
-                            SemanticColorRole::Text,
-                        ),
-                    )),
-                    (!hint.is_empty()).then(|| body(hint)),
-                )),
-                (others > 0).then(|| {
+                status_badge(prompter.stage.label()).tone(StatusTone::Info),
+                styled(
+                    prompter.title,
+                    TypeRole::Body,
+                    TextWeight::Semibold,
+                    SemanticColorRole::Text,
+                )
+                .flex_shrink(Some(0.0)),
+                note(hint)
+                    .flex_grow(Some(1.0))
+                    .flex_shrink(Some(1.0))
+                    .min_width(Some(LengthSpec::Px(0.0))),
+                (prompter.others > 0).then(|| {
                     press(
                         widget(
                             Button::new("换话题")
-                                .kind(ButtonKind::Text)
+                                .kind(ButtonKind::Ghost)
                                 .size(ControlSize::Small),
                         ),
                         ui,
@@ -125,7 +119,14 @@ fn prompter(ui: Ui) -> impl IntoView {
                 }),
             ))
             .into_any()
-    })
+    });
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .shrink(0.0)
+            .surface(SemanticColorRole::Subtle),
+    )
+    .children((content, divider()))
 }
 
 // ---- 话轮 ----
@@ -141,54 +142,51 @@ fn turn_view(ui: Ui, turn: Turn) -> impl IntoView {
                 .collect::<Vec<_>>()
         })
     });
-    let waiting = computed(move || {
-        ui.pending
-            .with(|items| items.iter().filter(|item| item.turn == id).count())
-    });
-    let said = match turn.kind {
-        TurnKind::Rescue => note(turn.text).into_any(),
-        kind => row_of(SpacingStep::Md)
-            .children((
-                styled(
-                    turn.text,
-                    TypeRole::CardTitle,
-                    TextWeight::Semibold,
-                    SemanticColorRole::Text,
+    col(SpacingStep::Md).children((
+        said(turn),
+        (move || !shown.with(Vec::is_empty)).then_show(move || {
+            shown
+                .each(
+                    |item| (item.id, item.memorable.is_some()),
+                    move |item| shown_row(ui, item),
                 )
-                .flex_shrink(Some(1.0))
-                .min_width(Some(LengthSpec::Px(0.0))),
-                (kind == TurnKind::EchoLive).then(|| status_badge("Echo-Live")),
-            ))
-            .into_any(),
-    };
-    widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Fill)
-            .gap_step(SpacingStep::Lg)
-            .align(AlignSpec::Start),
-    )
-    .children((
-        note(time_label(turn.at))
-            .width(Some(LengthSpec::Px(TIME_WIDTH)))
-            .flex_shrink(Some(0.0)),
-        grow_col(SpacingStep::Md).children((
-            said,
-            (move || !shown.with(Vec::is_empty)).then_show(move || {
-                shown
-                    .each(
-                        |item| (item.id, item.memorable.is_some()),
-                        move |item| shown_row(ui, item),
-                    )
-                    .gap(6.0)
-            }),
-            (move || waiting.get() > 0).then_show(move || {
-                row_of(SpacingStep::Sm).children(
-                    status_badge(move || Arc::from(format!("{} 条待审核", waiting.get())))
-                        .tone(StatusTone::Info),
-                )
-            }),
-        )),
+                .gap(6.0)
+        }),
     ))
+}
+
+/// 主播的一句话是靠右的气泡；救场没有对应的话，居中写明原因。
+fn said(turn: Turn) -> impl IntoView {
+    let time = note(time_label(turn.at)).flex_shrink(Some(0.0));
+    if turn.kind == TurnKind::Rescue {
+        return row_of(SpacingStep::Sm)
+            .bind(|row: &mut Stack| *row = row.clone().justify(JustifySpec::Center))
+            .children((time, note(turn.text).flex_shrink(Some(1.0))))
+            .into_any();
+    }
+    row_of(SpacingStep::Md)
+        .bind(|row: &mut Stack| *row = row.clone().justify(JustifySpec::End))
+        .children((
+            (turn.kind == TurnKind::EchoLive).then(|| status_badge("Echo-Live")),
+            time,
+            widget(
+                Stack::column(0.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .width(LengthSpec::Shrink)
+                    .max_width(BUBBLE)
+                    .surface(SemanticColorRole::Selected)
+                    .radius(RadiusTier::Lg)
+                    .padding_step(SpacingStep::Xl, SpacingStep::Md),
+            )
+            .children(styled(
+                turn.text,
+                TypeRole::CardTitle,
+                TextWeight::Medium,
+                SemanticColorRole::Text,
+            )),
+        ))
+        .into_any()
 }
 
 fn shown_row(ui: Ui, item: ScreenItem) -> impl IntoView {
@@ -225,12 +223,28 @@ fn welcome(ui: Ui) -> impl IntoView {
     };
     widget(
         Stack::fill_column(0.0)
-            .gap_step(SpacingStep::Xl)
+            .gap_step(SpacingStep::Lg)
             .align(AlignSpec::Center)
             .justify(JustifySpec::Center)
-            .padding(32.0),
+            .padding(16.0),
     )
     .children((
+        widget(
+            Stack::row(0.0)
+                .width(LengthSpec::Px(48.0))
+                .height(LengthSpec::Px(48.0))
+                .align(AlignSpec::Center)
+                .justify(JustifySpec::Center)
+                .surface(SemanticColorRole::Selected)
+                .radius(RadiusTier::Full),
+        )
+        .children(widget(IconGlyph::new(icons::BROADCAST).size(22.0)).bind(
+            |glyph: &mut IconGlyph| {
+                glyph
+                    .style
+                    .set_foreground(Some(SemanticColorRole::AccentOnSoft));
+            },
+        )),
         styled(
             move || {
                 if idle() {
@@ -240,7 +254,7 @@ fn welcome(ui: Ui) -> impl IntoView {
                 }
                 .to_string()
             },
-            TypeRole::Display,
+            TypeRole::Heading,
             TextWeight::Bold,
             SemanticColorRole::Text,
         ),
@@ -259,58 +273,9 @@ fn welcome(ui: Ui) -> impl IntoView {
                     Msg::StartLive
                 }),
                 press(action("演练一遍"), ui, || Msg::StartDemo),
-                press(action("换方案"), ui, || Msg::Open(Page::Prepare)),
+                press(action("换方案"), ui, || {
+                    Msg::Open(Page::Manage(Place::Plan(None)))
+                }),
             )),
-    ))
-}
-
-// ---- 输入 ----
-
-fn composer(ui: Ui) -> impl IntoView {
-    let submit = move |text: &str| {
-        if !text.trim().is_empty() {
-            ui.send(Msg::Voice(text.to_string()));
-            ui.voice_draft.set(String::new());
-        }
-    };
-    let model = move || {
-        if ui.model_error.get().is_some() {
-            ("模型出错", StatusTone::Danger)
-        } else if ui.model_ready.get() {
-            ("模型就绪", StatusTone::Success)
-        } else {
-            ("使用本地模板", StatusTone::Warning)
-        }
-    };
-    let echo = move || match ui.echo.get() {
-        EchoStatus::Off => ("Echo-Live 未连接", StatusTone::Neutral),
-        EchoStatus::Connecting => ("Echo-Live 连接中", StatusTone::Info),
-        EchoStatus::Connected { .. } => ("Echo-Live 已连接", StatusTone::Success),
-        EchoStatus::Failed(_) => ("Echo-Live 断开", StatusTone::Danger),
-    };
-    widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .shrink(0.0)
-            .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Xxxl, SpacingStep::Xl),
-    )
-    .children((
-        widget(TextInput::new("").size(ControlSize::Large))
-            .label(Some(Arc::from("主播语音文本")))
-            .placeholder(Arc::from("主播刚说的话，回车提交"))
-            .model(ui.voice_draft)
-            .on_submit(move |event: &TextSubmitted| submit(&event.value.to_string()))
-            .width(Some(LengthSpec::Fill)),
-        row_of(SpacingStep::Sm).children((
-            status_badge(move || Arc::from(model().0)).tone(move || model().1),
-            status_badge(move || Arc::from(echo().0)).tone(move || echo().1),
-            widget(Stack::spacer()),
-            ui.generating.then_show(|| {
-                row_of(SpacingStep::Sm)
-                    .width(None::<LengthSpec>)
-                    .children((spinner(), note("正在生成")))
-            }),
-        )),
     ))
 }

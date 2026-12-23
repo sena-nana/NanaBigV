@@ -1,73 +1,54 @@
-//! 审核台：当前候选、排队的候选和救场。按钮位置固定，不看也能按。
+//! 审核：输入卡片上方只放当前候选，其余排成一行。按钮贴着输入卡片，位置固定。
 
-use super::{avatar, paid_badge};
+use super::{floating, paid_badge};
 use crate::model::Msg;
 use crate::ui::Ui;
-use crate::widgets::{action, body, col, grow_col, note, press, row_of, scroll, section, styled};
+use crate::widgets::{avatar, body, col, grow_col, note, press, row_of, section, styled};
 use bigv_core::config::OutputMode;
 use bigv_core::engine::Candidate;
-use bigv_core::planner::Rescue;
+use bigv_core::planner::InteractionKind;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
-    EachExt, El, IntoView, WhenExt, callout, computed, divider, dynamic, list_item, signal,
-    status_badge, widget,
+    EachExt, El, IntoView, WhenExt, callout, computed, dynamic, signal, status_badge, widget,
 };
 use nana_ui::runtime::{
-    Button, ControlSize, LengthSpec, SemanticColorRole, Stack, StatusTone, TextInput, TextSubmitted,
+    AlignSpec, Button, ControlSize, LengthSpec, SemanticColorRole, Stack, StatusTone, TextInput,
+    TextSubmitted,
 };
-use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 use std::sync::Arc;
+
+/// 排队的候选最多露出几条，其余只计数。
+const QUEUE_SHOWN: usize = 3;
 
 pub fn view(ui: Ui) -> impl IntoView {
     let prompt_only = computed(move || {
         ui.config
             .with(|config| config.safety.output_mode == OutputMode::PromptOnly)
     });
+    dynamic(prompt_only, move |prompt_only| {
+        if *prompt_only {
+            suggestions(ui).into_any()
+        } else {
+            review(ui).into_any()
+        }
+    })
+}
+
+/// 卡片上方的一行：左边说明，右边补充。
+fn line(content: impl IntoView) -> impl IntoView {
     widget(
-        Stack::fill_column(0.0)
-            .gap_step(SpacingStep::Xl)
-            .padding(18.0),
+        Stack::row(0.0)
+            .width(LengthSpec::Fill)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .padding_xy(8.0, 0.0),
     )
-    .children((
-        dynamic(prompt_only, move |prompt_only| {
-            if *prompt_only {
-                suggestions(ui).into_any()
-            } else {
-                review(ui).into_any()
-            }
-        }),
-        divider(),
-        rescue(ui),
-    ))
+    .children(content)
 }
-
-fn heading(title: &str, badge: impl IntoView, aside: impl IntoView) -> impl IntoView {
-    row_of(SpacingStep::Md).children((
-        styled(
-            title.to_string(),
-            TypeRole::Heading,
-            TextWeight::Bold,
-            SemanticColorRole::Text,
-        ),
-        badge,
-        widget(Stack::spacer()),
-        aside,
-    ))
-}
-
-fn panel() -> El<Stack> {
-    widget(
-        Stack::fill_column(0.0)
-            .gap_step(SpacingStep::Xl)
-            .min_height(LengthSpec::Px(0.0)),
-    )
-}
-
-// ---- 审核 ----
 
 fn review(ui: Ui) -> impl IntoView {
-    let count = move || ui.pending.with(Vec::len);
     let focused = computed(move || {
         let id = ui.focused.get();
         let focused = ui
@@ -81,45 +62,37 @@ fn review(ui: Ui) -> impl IntoView {
         others.retain(|item| Some(item.id) != id);
         others
     });
-    panel().children((
-        heading(
-            "待审核",
-            status_badge(move || Arc::from(count().to_string()))
-                .tone(StatusTone::Info)
-                .visible(move || count() > 0),
-            note(move || format!("本场拦截 {}", ui.blocked.get()))
-                .visible(move || ui.blocked.get() > 0),
-        ),
+    let next = computed(move || {
+        others.with(|others| others.iter().take(QUEUE_SHOWN).cloned().collect::<Vec<_>>())
+    });
+    col(SpacingStep::Md).children((
+        (move || !others.with(Vec::is_empty)).then_show(move || {
+            line((
+                section(move || format!("还有 {} 条", others.with(Vec::len)))
+                    .flex_shrink(Some(0.0)),
+                next.each(|item| item.id, move |item| queued(ui, &item))
+                    .container(
+                        row_of(SpacingStep::Xs)
+                            .width(None::<LengthSpec>)
+                            .flex_grow(Some(1.0))
+                            .flex_shrink(Some(1.0)),
+                    ),
+                note("↑ ↓ 切换").flex_shrink(Some(0.0)),
+            ))
+        }),
         dynamic(focused, move |focused| match focused {
             Some((candidate, true)) => rewrite_card(ui, candidate.clone()).into_any(),
             Some((candidate, false)) => candidate_card(ui, candidate.clone()).into_any(),
-            None => nothing_to_review(ui).into_any(),
+            None => line(waiting(ui)).into_any(),
         }),
-        (move || !others.with(Vec::is_empty)).then_show(|| {
-            row_of(SpacingStep::Sm).children((
-                section("接下来"),
-                widget(Stack::spacer()),
-                note("↑ ↓ 切换"),
-            ))
-        }),
-        scroll(
-            others
-                .each(|item| item.id, move |item| queued_row(ui, item))
-                .gap(2.0),
-        ),
     ))
 }
 
 fn card() -> El<Stack> {
     widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .shrink(0.0)
-            .gap_step(SpacingStep::Xl)
-            .padding(16.0)
-            .surface(SemanticColorRole::Subtle)
-            .border(SemanticColorRole::BorderStrong, 1.0)
-            .radius(RadiusTier::Lg),
+        floating(SemanticColorRole::Accent)
+            .gap_step(SpacingStep::Lg)
+            .padding(14.0),
     )
 }
 
@@ -190,11 +163,9 @@ fn candidate_card(ui: Ui, candidate: Candidate) -> impl IntoView {
             press(wide("改写", "E", ButtonKind::Subtle, 1.0), ui, || {
                 Msg::BeginRewrite
             }),
-            press(
-                wide("忽略", "X", ButtonKind::Subtle, 1.0),
-                ui,
-                move || Msg::Ignore(id),
-            ),
+            press(wide("忽略", "X", ButtonKind::Menu, 1.0), ui, move || {
+                Msg::Ignore(id)
+            }),
         )),
     ))
 }
@@ -224,30 +195,35 @@ fn rewrite_card(ui: Ui, candidate: Candidate) -> impl IntoView {
                 ui,
                 move || Msg::Rewrite(draft.get_untracked()),
             ),
-            press(wide("取消", "Esc", ButtonKind::Subtle, 1.0), ui, || {
+            press(wide("取消", "Esc", ButtonKind::Menu, 1.0), ui, || {
                 Msg::CancelRewrite
             }),
         )),
     ))
 }
 
-fn queued_row(ui: Ui, candidate: Candidate) -> impl IntoView {
+/// 排队的一条：点一下就换成当前候选。
+fn queued(ui: Ui, candidate: &Candidate) -> impl IntoView + use<> {
     let id = candidate.id;
-    list_item(candidate.content.clone())
-        .bind(|row| row.auto_height = true)
-        .leading(avatar(&candidate.audience_name, candidate.remembered))
-        .content(col(SpacingStep::Xxs).children((
-            body(candidate.content.clone()),
-            note(candidate.audience_name.clone()),
-        )))
-        .trailing(
-            widget(Stack::row(0.0))
-                .children(paid_badge(candidate.kind, candidate.amount.as_deref())),
-        )
-        .on_activate(move || ui.send(Msg::Focus(id)))
+    let mut label = format!("{}  {}", candidate.audience_name, candidate.content);
+    if candidate.kind != InteractionKind::Danmaku {
+        label.insert_str(0, &format!("[{}] ", candidate.kind.label()));
+    }
+    press(
+        widget(
+            Button::new(label)
+                .kind(ButtonKind::Menu)
+                .size(ControlSize::Small),
+        ),
+        ui,
+        move || Msg::Focus(id),
+    )
+    .flex_shrink(Some(1.0))
+    .min_width(Some(LengthSpec::Px(0.0)))
 }
 
-fn nothing_to_review(ui: Ui) -> impl IntoView {
+/// 没有候选时说明原因。
+fn waiting(ui: Ui) -> impl IntoView {
     note(move || {
         let mode = ui.config.with(|config| config.safety.output_mode);
         match ui.session.get().map(|session| session.paused) {
@@ -265,52 +241,35 @@ fn nothing_to_review(ui: Ui) -> impl IntoView {
 // ---- 仅提词 ----
 
 fn suggestions(ui: Ui) -> impl IntoView {
-    panel().children((
-        heading("弹幕可能会问", (), ()),
-        note("仅提词模式：只给主播参考，不会上屏。"),
-        scroll(
-            ui.suggestions
-                .each(
-                    |item| item.id,
-                    |item| {
-                        row_of(SpacingStep::Md).children((
-                            avatar(&item.audience_name, item.remembered),
-                            styled(
-                                item.content,
-                                TypeRole::CardTitle,
-                                TextWeight::Regular,
-                                SemanticColorRole::Text,
-                            )
+    let recent = computed(move || {
+        ui.suggestions
+            .with(|items| items.iter().take(SUGGESTIONS).cloned().collect::<Vec<_>>())
+    });
+    widget(
+        floating(SemanticColorRole::BorderSoft)
+            .gap_step(SpacingStep::Lg)
+            .padding(14.0),
+    )
+    .children((
+        row_of(SpacingStep::Sm).children((
+            section("弹幕可能会问").flex_grow(Some(1.0)),
+            note("只给主播参考，不会上屏"),
+        )),
+        (move || recent.with(Vec::is_empty)).then_show(|| note("主播说话后会列在这里。")),
+        recent
+            .each(
+                |item| item.id,
+                |item| {
+                    row_of(SpacingStep::Md).children((
+                        avatar(&item.audience_name, item.remembered),
+                        body(item.content)
                             .flex_shrink(Some(1.0))
                             .min_width(Some(LengthSpec::Px(0.0))),
-                        ))
-                    },
-                )
-                .gap(14.0),
-        ),
-    ))
-}
-
-// ---- 冷场救急 ----
-
-fn rescue(ui: Ui) -> impl IntoView {
-    let disabled =
-        move || ui.session.get().is_none_or(|session| session.paused) || ui.generating.get();
-    let buttons: Vec<_> = Rescue::ALL
-        .into_iter()
-        .map(|rescue| {
-            press(
-                action(rescue.label())
-                    .disabled(disabled)
-                    .width(Some(LengthSpec::Px(0.0)))
-                    .flex_grow(Some(1.0)),
-                ui,
-                move || Msg::Rescue(rescue),
+                    ))
+                },
             )
-        })
-        .collect();
-    col(SpacingStep::Md).flex_shrink(Some(0.0)).children((
-        section("冷场救急"),
-        row_of(SpacingStep::Sm).children(buttons),
+            .gap(8.0),
     ))
 }
+
+const SUGGESTIONS: usize = 4;
