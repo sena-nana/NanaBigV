@@ -302,6 +302,10 @@ pub struct AppSettings {
     pub appearance: Appearance,
     pub echo_live_url: String,
     pub echo_live_auto_connect: bool,
+    /// 直播时用麦克风听主播说话；没有下载识别模型时不生效。
+    pub voice_input: bool,
+    /// 麦克风名称，空为系统默认。
+    pub microphone: String,
 }
 
 impl Default for AppSettings {
@@ -310,6 +314,8 @@ impl Default for AppSettings {
             appearance: Appearance::Dark,
             echo_live_url: DEFAULT_URL.to_string(),
             echo_live_auto_connect: false,
+            voice_input: true,
+            microphone: String::new(),
         }
     }
 }

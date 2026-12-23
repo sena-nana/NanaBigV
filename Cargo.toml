@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bigv-core", "crates/bigv-app"]
+members = ["crates/bigv-core", "crates/bigv-speech", "crates/bigv-app"]
 
 [workspace.package]
 version = "0.1.0"

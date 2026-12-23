@@ -2,6 +2,7 @@
 
 use crate::model::{Msg, Removal};
 use crate::navigation::Page;
+use crate::voice::{Microphone, VoiceModel, VoiceStatus};
 use bigv_core::config::{AppSettings, GenerationRecord, LiveAssistConfig, default_config};
 use bigv_core::engine::{Candidate, Prompter, ScreenItem, Session};
 use bigv_core::memory::{MemoryStoreSnapshot, MemoryWriteRecord, empty_memory};
@@ -64,6 +65,7 @@ pub struct Ui {
     pub probe: Signal<Task<String>>,
     pub models: Signal<Task<Vec<String>>>,
     pub echo: Signal<EchoStatus>,
+    pub voice: Signal<VoiceStatus>,
     pub removal: Signal<Option<Removal>>,
     pub problem: Signal<Option<String>>,
     pub data_dir: Signal<String>,
@@ -103,6 +105,11 @@ impl Ui {
             probe: signal(Task::Idle),
             models: signal(Task::Idle),
             echo: signal(EchoStatus::Off),
+            voice: signal(VoiceStatus {
+                model: VoiceModel::Missing,
+                microphone: Microphone::Off,
+                microphones: vec![],
+            }),
             removal: signal(None),
             problem: signal(None),
             data_dir: signal(String::new()),

@@ -283,6 +283,7 @@ mod tests {
             Place::Memory(Layer::Facts),
             Place::Memory(Layer::Audiences),
             Place::Memory(Layer::Recaps),
+            Place::Voice,
             Place::Model,
             Place::Output,
             Place::Safety,
@@ -377,6 +378,15 @@ mod tests {
                 .iter()
                 .all(|item| item.local)
         );
+    }
+
+    #[test]
+    fn microphone_button_leads_to_the_missing_model() {
+        let mut bench = Bench::new("voice", 9009);
+        bench.send(Msg::StartLive, T0);
+        bench.send(Msg::ToggleVoiceInput, T0);
+        assert_eq!(bench.ui.page.get_untracked(), Page::Manage(Place::Voice));
+        assert!(bench.ui.settings.get_untracked().voice_input);
     }
 
     #[test]

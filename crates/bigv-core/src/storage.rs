@@ -197,6 +197,24 @@ mod tests {
     }
 
     #[test]
+    fn settings_saved_before_voice_input_still_load() {
+        let settings: AppSettings = serde_json::from_str(
+            r#"{"appearance":"light","echoLiveUrl":"ws://x","echoLiveAutoConnect":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings,
+            AppSettings {
+                appearance: crate::config::Appearance::Light,
+                echo_live_url: "ws://x".into(),
+                echo_live_auto_connect: true,
+                ..AppSettings::default()
+            }
+        );
+        assert!(settings.voice_input);
+    }
+
+    #[test]
     fn legacy_tauri_store_is_read_and_migrated() {
         let storage = storage();
         fs::write(

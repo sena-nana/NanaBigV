@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   publish-windows:
-    name: Publish Windows executable
+    name: Publish Windows package
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -74,9 +74,18 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p bigv-app
 
+      # 语音识别库是动态库，必须和 exe 放在同一目录。
+      - name: Package
+        shell: pwsh
+        run: |
+          foreach ($dll in "sherpa-onnx-c-api.dll", "onnxruntime.dll") {
+            if (-not (Test-Path "target/release/$dll")) { throw "缺少 $dll" }
+          }
+          Compress-Archive -Path target/release/nanabigv.exe, target/release/*.dll -DestinationPath nanabigv-windows-x64.zip
+
       - name: Create draft release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release_ref.outputs.tag }}
-        run: gh release create $env:TAG target/release/nanabigv.exe --draft --generate-notes --target (git rev-parse HEAD) --title "NaNaBigV $env:TAG"
+        run: gh release create $env:TAG nanabigv-windows-x64.zip --draft --generate-notes --target (git rev-parse HEAD) --title "NaNaBigV $env:TAG"

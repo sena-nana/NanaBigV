@@ -6,6 +6,7 @@ mod status_bar;
 mod timeline;
 
 use crate::ui::Ui;
+use crate::voice::Microphone;
 use bigv_core::config::LiveAssistConfig;
 use bigv_core::planner::InteractionKind;
 use nana_ui::icons_tabler as icons;
@@ -68,6 +69,8 @@ fn notices(ui: Ui) -> impl IntoView {
         let no_audience = |config: &LiveAssistConfig| config.active_groups().next().is_none();
         if ui.config.with(no_audience) {
             "当前方案没有选观众组，不会生成互动。请在方案里勾选。".to_string()
+        } else if let Microphone::Failed(error) = ui.voice.get().microphone {
+            format!("听不到主播说话：{error}。点麦克风按钮重试，或先手动输入。")
         } else if let Some(error) = ui.model_error.get() {
             format!("模型请求失败，已改用本地模板：{error}")
         } else if ui.rate_limited.get() {

@@ -8,4 +8,5 @@ mod pages;
 pub mod shell;
 mod theme;
 pub mod ui;
+pub mod voice;
 mod widgets;

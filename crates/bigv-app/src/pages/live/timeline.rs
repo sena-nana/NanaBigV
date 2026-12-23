@@ -4,6 +4,7 @@ use super::{centered, paid_badge};
 use crate::model::Msg;
 use crate::navigation::{Page, Place};
 use crate::ui::Ui;
+use crate::voice::{Microphone, VoiceModel};
 use crate::widgets::{action, avatar, body, col, note, press, row_of, styled};
 use bigv_core::clock::time_label;
 use bigv_core::engine::ScreenItem;
@@ -262,7 +263,15 @@ fn welcome(ui: Ui) -> impl IntoView {
             if idle() {
                 plan()
             } else {
-                "语音识别尚未接入，先在下面输入主播刚说的话，或连接 Echo-Live。".into()
+                match ui.voice.get().microphone {
+                    Microphone::Listening | Microphone::Speaking => {
+                        "正在听，主播说的话会出现在这里。".into()
+                    }
+                    Microphone::Opening => "正在打开麦克风…".into(),
+                    Microphone::Off | Microphone::Failed(_) => {
+                        "在下面输入主播刚说的话；点麦克风按钮可以自动识别。".into()
+                    }
+                }
             }
         }),
         row_of(SpacingStep::Sm)
@@ -276,6 +285,10 @@ fn welcome(ui: Ui) -> impl IntoView {
                 press(action("换方案"), ui, || {
                     Msg::Open(Page::Manage(Place::Plan(None)))
                 }),
+                press(action("启用语音识别"), ui, || {
+                    Msg::Open(Page::Manage(Place::Voice))
+                })
+                .visible(move || ui.voice.with(|voice| voice.model != VoiceModel::Ready)),
             )),
     ))
 }

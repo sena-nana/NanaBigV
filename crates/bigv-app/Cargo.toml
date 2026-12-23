@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 bigv-core = { path = "../bigv-core" }
+bigv-speech = { path = "../bigv-speech" }
 nana-app-icon.workspace = true
 nana-ui = { workspace = true, features = ["hosted", "bundled-fonts", "icons-tabler", "no-default-app-icon"] }
 nana-ui-platform.workspace = true

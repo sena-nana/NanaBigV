@@ -1,7 +1,8 @@
 //! 应用状态：把界面消息变成引擎调用、后台任务和落盘，再把结果发布给界面。
 
-use crate::navigation::Page;
+use crate::navigation::{Page, Place};
 use crate::ui::{EchoStatus, Sender, Task, Ui};
+use crate::voice::{Microphone, Report, VoiceInput};
 use bigv_core::clock::{date_time_label, duration_label, now_ms};
 use bigv_core::config::{AppSettings, LiveAssistConfig};
 use bigv_core::demo;
@@ -69,6 +70,12 @@ pub enum Msg {
         result: Result<String, String>,
     },
 
+    /// 开关麦克风；没有识别模型时去下载，出错时重试。
+    ToggleVoiceInput,
+    DownloadVoiceModel,
+    CancelVoiceDownload,
+    VoiceReport(Report),
+
     ConnectEchoLive,
     DisconnectEchoLive,
     EchoLive {
@@ -87,6 +94,7 @@ pub enum Removal {
     Group(String),
     Memory(String),
     Records,
+    VoiceModel,
 }
 
 impl Removal {
@@ -105,6 +113,7 @@ impl Removal {
                 "只清空记录，不影响长期记忆，无法撤销。",
                 "清空",
             ),
+            Self::VoiceModel => ("删除识别模型", "之后要重新下载才能识别主播语音。", "删除"),
         }
     }
 }
@@ -128,6 +137,7 @@ pub struct Model {
     echo: Option<EchoLiveConnection>,
     echo_id: u64,
     echo_status: EchoStatus,
+    voice: VoiceInput,
     /// 下一句演练台词的序号和时间。
     demo_next: Option<(usize, u64)>,
 
@@ -147,6 +157,7 @@ impl Model {
             loaded.provider.is_ready(),
             now,
         );
+        let voice = VoiceInput::new(storage.dir().join("speech"), send.clone());
         let mut model = Self {
             engine,
             provider: loaded.provider,
@@ -164,6 +175,7 @@ impl Model {
             echo: None,
             echo_id: 0,
             echo_status: EchoStatus::Off,
+            voice,
             demo_next: None,
             unsaved: Unsaved::default(),
             provider_unsaved: false,
@@ -206,7 +218,12 @@ impl Model {
 
     pub fn handle(&mut self, message: Msg, now: u64) {
         match message {
-            Msg::Open(page) => self.page = page,
+            Msg::Open(page) => {
+                if page == Page::Manage(Place::Voice) {
+                    self.voice.list_microphones();
+                }
+                self.page = page;
+            }
 
             Msg::StartLive => self.engine.start(false, now),
             Msg::StartDemo => {
@@ -224,10 +241,7 @@ impl Model {
                     self.set_paused(!session.paused, now);
                 }
             }
-            Msg::Voice(text) => {
-                let job = self.engine.submit_voice(&text, now);
-                self.run(job);
-            }
+            Msg::Voice(text) => self.submit_voice(&text, now),
             Msg::Rescue(rescue) => {
                 let job = self.engine.rescue(rescue, now);
                 self.run(job);
@@ -341,6 +355,26 @@ impl Model {
                 self.run(job);
             }
 
+            Msg::ToggleVoiceInput => {
+                if !self.voice.ready() {
+                    return self.handle(Msg::Open(Page::Manage(Place::Voice)), now);
+                }
+                if matches!(self.voice.status().microphone, Microphone::Failed(_)) {
+                    self.voice.stop();
+                } else {
+                    self.settings.voice_input = !self.settings.voice_input;
+                    self.settings_unsaved = true;
+                    self.edited_at = now;
+                }
+            }
+            Msg::DownloadVoiceModel => self.voice.download(),
+            Msg::CancelVoiceDownload => self.voice.cancel_download(),
+            Msg::VoiceReport(report) => {
+                if let Some(text) = self.voice.report(report) {
+                    self.submit_voice(&text, now);
+                }
+            }
+
             Msg::ConnectEchoLive => self.connect_echo_live(),
             Msg::DisconnectEchoLive => {
                 self.echo = None;
@@ -358,7 +392,24 @@ impl Model {
                 }
             }
         }
+        self.follow_session();
         self.collect_unsaved(now);
+    }
+
+    fn submit_voice(&mut self, text: &str, now: u64) {
+        let job = self.engine.submit_voice(text, now);
+        self.run(job);
+    }
+
+    /// 只在真实直播且未暂停时占用麦克风。
+    fn follow_session(&mut self) {
+        let live = self
+            .engine
+            .session()
+            .is_some_and(|session| !session.paused && !session.demo);
+        let wanted = live && self.settings.voice_input;
+        self.voice
+            .follow(wanted.then_some(self.settings.microphone.as_str()));
     }
 
     fn set_paused(&mut self, paused: bool, now: u64) {
@@ -479,6 +530,11 @@ impl Model {
             }),
             Removal::Memory(id) => self.engine.update_memory(|memory| memory.forget(&id)),
             Removal::Records => self.engine.clear_records(),
+            Removal::VoiceModel => {
+                if let Err(error) = self.voice.remove_model() {
+                    self.problems.push(format!("删除识别模型失败：{error}"));
+                }
+            }
         }
     }
 
@@ -577,6 +633,7 @@ impl Model {
         ui.probe.set_if_changed(self.probe.clone());
         ui.models.set_if_changed(self.models.clone());
         ui.echo.set_if_changed(self.echo_status.clone());
+        ui.voice.set_if_changed(self.voice.status().clone());
         ui.removal.set_if_changed(self.removal.clone());
         ui.problem.set_if_changed(self.problems.first().cloned());
         ui.data_dir

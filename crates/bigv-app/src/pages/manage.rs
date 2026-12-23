@@ -3,7 +3,7 @@
 use crate::model::Msg;
 use crate::navigation::{Layer, Page, Place};
 use crate::pages::live::session_state;
-use crate::pages::{prepare, review, settings};
+use crate::pages::{prepare, review, settings, voice};
 use crate::ui::Ui;
 use crate::widgets::{note, scroll, styled};
 use bigv_core::config::{GenerationRecord, LiveAssistConfig};
@@ -40,6 +40,7 @@ const SECTIONS: [(&str, &[Entry]); 3] = [
     (
         "设置",
         &[
+            (icons::MICROPHONE, "主播语音", Place::Voice),
             (icons::SPARKLES, "生成模型", Place::Model),
             (icons::ADJUSTMENTS, "输出与节奏", Place::Output),
             (icons::SHIELD_CHECK, "安全与质量", Place::Safety),
@@ -67,6 +68,7 @@ pub fn view(ui: Ui) -> impl IntoView {
             Place::Script => prepare::script(ui),
             Place::Session(id) => review::session(ui, *id),
             Place::Memory(layer) => review::memory(ui, *layer),
+            Place::Voice => voice::view(ui),
             Place::Model => settings::model(ui),
             Place::Output => settings::output(ui),
             Place::Safety => settings::safety(ui),

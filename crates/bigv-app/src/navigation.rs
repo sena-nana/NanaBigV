@@ -17,6 +17,7 @@ pub enum Place {
     /// 场次的开播时间。
     Session(Option<u64>),
     Memory(Layer),
+    Voice,
     Model,
     Output,
     Safety,

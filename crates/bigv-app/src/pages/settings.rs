@@ -44,7 +44,7 @@ pub fn general(ui: Ui) -> AnyView {
     form("外观与数据", "主题、演练和本机数据。", application(ui))
 }
 
-fn form(title: &str, summary: &str, content: impl IntoView) -> AnyView {
+pub fn form(title: &str, summary: &str, content: impl IntoView) -> AnyView {
     page(
         title.to_string(),
         summary.to_string(),
