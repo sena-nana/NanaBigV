@@ -3,10 +3,10 @@
 //! 文件名、顶层键和 camelCase 字段沿用 Tauri 版，同一应用标识解析到同一个数据
 //! 目录，旧数据可以直接读取。读取失败时把坏文件改名保留，不用默认值覆盖。
 
+use crate::analysis::{MAX_PRACTICES, Practice};
+use crate::bilibili::Credentials;
 use crate::clock::now_ms;
-use crate::config::{
-    AppSettings, GenerationRecord, LiveAssistConfig, MAX_GENERATION_RECORDS, default_config,
-};
+use crate::config::{AppSettings, LiveAssistConfig, default_config};
 use crate::memory::{MemoryStoreSnapshot, empty_memory};
 use crate::provider::ProviderConfig;
 use serde::{Serialize, de::DeserializeOwned};
@@ -16,9 +16,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const CONFIG: (&str, &str) = ("live-assist.json", "liveAssistConfig");
-const RECORDS: (&str, &str) = ("generation-records.json", "records");
+/// 旧版的互动记录。不再读写，只把混在配置里的那份搬出来保留。
+const LEGACY_RECORDS: (&str, &str) = ("generation-records.json", "records");
+const PRACTICES: (&str, &str) = ("practice-sessions.json", "practices");
 const MEMORY: (&str, &str) = ("memory.json", "memory");
 const PROVIDER: (&str, &str) = ("provider-settings.json", "provider");
+const BILIBILI: (&str, &str) = ("bilibili-settings.json", "bilibili");
 const SETTINGS: (&str, &str) = ("app-settings.json", "settings");
 
 pub struct Storage {
@@ -28,9 +31,11 @@ pub struct Storage {
 /// 启动时读到的全部数据，以及需要告诉操作者的问题。
 pub struct Loaded {
     pub config: LiveAssistConfig,
-    pub records: Vec<GenerationRecord>,
+    /// 新的在前。
+    pub practices: Vec<Practice>,
     pub memory: MemoryStoreSnapshot,
     pub provider: ProviderConfig,
+    pub bilibili: Credentials,
     pub settings: AppSettings,
     pub problems: Vec<String>,
 }
@@ -51,14 +56,14 @@ impl Storage {
             .unwrap_or_else(default_config);
         let legacy_records = config.normalize();
 
-        let mut records: Vec<GenerationRecord> =
-            self.read(RECORDS, &mut problems).unwrap_or_else(|| {
-                legacy_records
-                    .into_iter()
-                    .filter(|record| !record.id.starts_with("record-default-"))
-                    .collect()
-            });
-        records.truncate(MAX_GENERATION_RECORDS);
+        if !legacy_records.is_empty()
+            && !self.dir.join(LEGACY_RECORDS.0).exists()
+            && let Err(error) = self.write(LEGACY_RECORDS, &legacy_records)
+        {
+            problems.push(format!("保留旧版互动记录失败：{error}"));
+        }
+        let mut practices: Vec<Practice> = self.read(PRACTICES, &mut problems).unwrap_or_default();
+        practices.truncate(MAX_PRACTICES);
 
         let mut memory: MemoryStoreSnapshot = self
             .read(MEMORY, &mut problems)
@@ -79,9 +84,10 @@ impl Storage {
 
         Loaded {
             config,
-            records,
+            practices,
             memory,
             provider: self.read(PROVIDER, &mut problems).unwrap_or_default(),
+            bilibili: self.read(BILIBILI, &mut problems).unwrap_or_default(),
             settings: self.read(SETTINGS, &mut problems).unwrap_or_default(),
             problems,
         }
@@ -91,8 +97,8 @@ impl Storage {
         self.write(CONFIG, config)
     }
 
-    pub fn save_records(&self, records: &[GenerationRecord]) -> io::Result<()> {
-        self.write(RECORDS, &records)
+    pub fn save_practices(&self, practices: &[Practice]) -> io::Result<()> {
+        self.write(PRACTICES, practices)
     }
 
     pub fn save_memory(&self, memory: &MemoryStoreSnapshot) -> io::Result<()> {
@@ -101,6 +107,10 @@ impl Storage {
 
     pub fn save_provider(&self, provider: &ProviderConfig) -> io::Result<()> {
         self.write(PROVIDER, provider)
+    }
+
+    pub fn save_bilibili(&self, credentials: &Credentials) -> io::Result<()> {
+        self.write(BILIBILI, credentials)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> io::Result<()> {
@@ -176,7 +186,7 @@ mod tests {
     fn missing_files_load_defaults_without_problems() {
         let loaded = storage().load();
         assert!(loaded.problems.is_empty());
-        assert!(loaded.records.is_empty());
+        assert!(loaded.practices.is_empty());
         assert!(loaded.memory.audience_profiles.is_empty());
     }
 
@@ -240,12 +250,11 @@ mod tests {
                 .disabled_memes
                 .contains(&"过期梗".to_string())
         );
-        // 旧的生成记录搬到独立文件，示例记录不保留。
-        assert_eq!(loaded.records.len(), 1);
-        assert_eq!(loaded.records[0].id, "record-real");
-        // 当时还没有场次和话轮。
-        assert_eq!((loaded.records[0].session, loaded.records[0].turn), (0, 0));
-        assert!(loaded.records[0].quote.is_empty());
+        // 旧的互动记录搬到独立文件原样保留，保存配置后不会丢。
+        storage.save_config(&loaded.config).unwrap();
+        let kept = fs::read_to_string(storage.dir.join(LEGACY_RECORDS.0)).unwrap();
+        assert!(kept.contains("record-real") && kept.contains("riskTags"));
+        assert_eq!(storage.load().config, loaded.config);
         // 示例画像被剔除，自己写入的事实保留，原文件有备份。
         assert!(loaded.memory.audience_profiles.is_empty());
         assert_eq!(loaded.memory.long_term_facts.len(), 1);

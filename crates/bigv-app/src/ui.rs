@@ -3,11 +3,14 @@
 use crate::model::{Msg, Removal};
 use crate::navigation::Page;
 use crate::voice::{Microphone, VoiceModel, VoiceStatus};
-use bigv_core::config::{AppSettings, GenerationRecord, LiveAssistConfig, default_config};
-use bigv_core::engine::{Candidate, Prompter, ScreenItem, Session};
+use bigv_core::analysis::Practice;
+use bigv_core::bilibili::Credentials;
+use bigv_core::config::{AppSettings, LiveAssistConfig, default_config};
+use bigv_core::engine::{AnalysisState, PracticeBlocker, Session};
 use bigv_core::memory::{MemoryStoreSnapshot, MemoryWriteRecord, empty_memory};
+use bigv_core::prompter::Board;
 use bigv_core::provider::ProviderConfig;
-use bigv_core::timeline::Turn;
+use bigv_core::transcript::Line;
 use nana_ui::runtime::view::{Signal, signal};
 use std::sync::Arc;
 
@@ -33,6 +36,31 @@ pub enum EchoStatus {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BilibiliStatus {
+    Off,
+    Connecting,
+    /// 主播昵称和收到的条数。
+    Connected(String, usize),
+    Reconnecting(String),
+    Failed(String),
+}
+
+impl BilibiliStatus {
+    pub fn active(&self) -> bool {
+        !matches!(self, Self::Off | Self::Failed(_))
+    }
+}
+
+/// 提词板的显示状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prompting {
+    pub board: Board,
+    pub covered: Vec<String>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Ui {
     send: Signal<Sender>,
@@ -40,31 +68,32 @@ pub struct Ui {
     pub page: Signal<Page>,
     pub session: Signal<Option<Session>>,
     pub elapsed: Signal<String>,
-    pub silence: Signal<u64>,
     /// 新的在后。
-    pub turns: Signal<Vec<Turn>>,
-    pub pending: Signal<Vec<Candidate>>,
-    pub focused: Signal<Option<u64>>,
-    pub rewriting: Signal<bool>,
-    pub rewrite_error: Signal<Option<String>>,
-    pub screen: Signal<Vec<ScreenItem>>,
-    pub suggestions: Signal<Vec<Candidate>>,
-    pub prompter: Signal<Option<Prompter>>,
-    pub generating: Signal<bool>,
+    pub lines: Signal<Vec<Line>>,
+    /// 没有启用提词板时为空。
+    pub prompting: Signal<Option<Prompting>>,
+    pub audience_error: Signal<Option<String>>,
+    pub practice_blocker: Signal<Option<PracticeBlocker>>,
     pub model_ready: Signal<bool>,
-    pub model_error: Signal<Option<String>>,
-    pub rate_limited: Signal<bool>,
-    pub blocked: Signal<usize>,
+    /// 只显示提词板的窄窗。
+    pub compact: Signal<bool>,
 
     pub config: Signal<LiveAssistConfig>,
     pub memory: Signal<MemoryStoreSnapshot>,
     pub quarantined: Signal<Vec<MemoryWriteRecord>>,
-    pub records: Signal<Vec<GenerationRecord>>,
+    /// 新的在前。
+    pub practices: Signal<Vec<Practice>>,
+    /// 正在分析或分析失败的练习。
+    pub analyses: Signal<Vec<(u64, AnalysisState)>>,
     pub settings: Signal<AppSettings>,
     pub provider: Signal<ProviderConfig>,
     pub probe: Signal<Task<String>>,
     pub models: Signal<Task<Vec<String>>>,
     pub echo: Signal<EchoStatus>,
+    pub credentials: Signal<Credentials>,
+    pub bilibili: Signal<BilibiliStatus>,
+    /// 被其他程序占用、没有注册上的全局快捷键。
+    pub hotkeys_taken: Signal<Vec<&'static str>>,
     pub voice: Signal<VoiceStatus>,
     pub removal: Signal<Option<Removal>>,
     pub problem: Signal<Option<String>>,
@@ -82,29 +111,25 @@ impl Ui {
             page: signal(Page::Live),
             session: signal(None),
             elapsed: signal(String::new()),
-            silence: signal(0),
-            turns: signal(vec![]),
-            pending: signal(vec![]),
-            focused: signal(None),
-            rewriting: signal(false),
-            rewrite_error: signal(None),
-            screen: signal(vec![]),
-            suggestions: signal(vec![]),
-            prompter: signal(None),
-            generating: signal(false),
+            lines: signal(vec![]),
+            prompting: signal(None),
+            audience_error: signal(None),
+            practice_blocker: signal(None),
             model_ready: signal(false),
-            model_error: signal(None),
-            rate_limited: signal(false),
-            blocked: signal(0),
+            compact: signal(false),
             config: signal(default_config()),
             memory: signal(empty_memory()),
             quarantined: signal(vec![]),
-            records: signal(vec![]),
+            practices: signal(vec![]),
+            analyses: signal(vec![]),
             settings: signal(AppSettings::default()),
             provider: signal(ProviderConfig::default()),
             probe: signal(Task::Idle),
             models: signal(Task::Idle),
             echo: signal(EchoStatus::Off),
+            credentials: signal(Credentials::default()),
+            bilibili: signal(BilibiliStatus::Off),
+            hotkeys_taken: signal(vec![]),
             voice: signal(VoiceStatus {
                 model: VoiceModel::Missing,
                 microphone: Microphone::Off,
@@ -131,6 +156,10 @@ impl Ui {
 
     pub fn edit_settings(&self, edit: impl FnOnce(&mut AppSettings) + Send + 'static) {
         self.send(Msg::EditSettings(Box::new(edit)));
+    }
+
+    pub fn edit_credentials(&self, edit: impl FnOnce(&mut Credentials) + Send + 'static) {
+        self.send(Msg::EditCredentials(Box::new(edit)));
     }
 
     pub fn edit_provider(&self, edit: impl FnOnce(&mut ProviderConfig) + Send + 'static) {

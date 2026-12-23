@@ -2,6 +2,7 @@
 
 pub mod app;
 mod card_activation;
+mod hotkeys;
 pub mod model;
 pub mod navigation;
 mod pages;

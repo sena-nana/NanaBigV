@@ -1,8 +1,7 @@
 use crate::echo_live::DEFAULT_URL;
-use crate::planner::InteractionKind;
+use crate::transcript::InteractionKind;
 use serde::{Deserialize, Serialize};
-
-pub const MAX_GENERATION_RECORDS: usize = 200;
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -11,12 +10,14 @@ pub struct LiveAssistConfig {
     pub plans: Vec<LivePlan>,
     pub audience_groups: Vec<AudienceGroup>,
     pub topic_cards: Vec<TopicCard>,
-    pub outline: StreamOutline,
     pub meme_library: MemeLibrary,
     pub safety: SafetyConfig,
-    /// 旧版把记录混存在配置里；只读，由 [`Self::normalize`] 取走。
+    /// 旧版所有方案共用一份大纲；只读，归一化时分给还没有大纲的方案。
     #[serde(default, skip_serializing)]
-    generation_records: Vec<GenerationRecord>,
+    outline: StreamOutline,
+    /// 旧版把互动记录混存在配置里；只读，由 [`Self::normalize`] 取走。
+    #[serde(default, skip_serializing)]
+    generation_records: Vec<Value>,
 }
 
 /// 一场直播的准备内容。用哪些观众组和话题只由这里的两个 id 列表决定。
@@ -32,29 +33,7 @@ pub struct LivePlan {
     pub banned_topics: Vec<String>,
     pub audience_group_ids: Vec<String>,
     pub topic_card_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputMode {
-    /// 只给主播看提词，不产生候选弹幕。
-    PromptOnly,
-    /// 每条都由操作者确认后上屏。
-    ManualReview,
-    /// 普通弹幕自动上屏，有风险标签的仍进审核。
-    AutoAssist,
-}
-
-impl OutputMode {
-    pub const ALL: [Self; 3] = [Self::PromptOnly, Self::ManualReview, Self::AutoAssist];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::PromptOnly => "仅提词",
-            Self::ManualReview => "人工审核",
-            Self::AutoAssist => "自动上屏",
-        }
-    }
+    pub outline: StreamOutline,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -69,7 +48,6 @@ pub struct AudienceGroup {
     pub praise_rate: u8,
     pub meme_rate: u8,
     pub roast_rate: u8,
-    pub topic_rate: u8,
     pub silence_trigger_rate: u8,
     pub language_styles: Vec<String>,
     pub boundary_rules: Vec<String>,
@@ -124,8 +102,19 @@ pub struct TopicCard {
     pub id: String,
     pub title: String,
     pub stage: TopicStage,
+    /// 观众可能会问的话。
     pub recommended_danmaku: Vec<String>,
+    /// 主播怎么开头。
     pub host_talking_point: String,
+    /// 故事要点，按讲的顺序。
+    #[serde(default)]
+    pub story_points: Vec<String>,
+    /// 可以抛给观众的问题。
+    #[serde(default)]
+    pub questions: Vec<String>,
+    /// 适合从哪些内容转过来。
+    #[serde(default)]
+    pub leads: Vec<String>,
     pub unsuitable_content: Vec<String>,
     /// 同 [`AudienceGroup::enabled`]。
     #[serde(default = "enabled", skip_serializing)]
@@ -179,22 +168,17 @@ pub struct MemeLibrary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SafetyConfig {
-    pub output_mode: OutputMode,
     pub basic_rules: Vec<Toggle>,
     pub quality_filters: Vec<Toggle>,
     pub max_generated_per_minute: u8,
-    pub max_consecutive_per_topic: u8,
-    /// 多少秒没有主播输入算冷场；0 表示不自动救场。
+    /// 主播安静多少秒后，观众可以自己开口；0 表示一直等主播。
     #[serde(default = "default_silence_seconds")]
     pub silence_trigger_seconds: u16,
     #[serde(default)]
     pub channels: Channels,
-    /// 旧版与输出模式重复的开关；只读，归一化时并入输出模式。
-    #[serde(default, skip_serializing)]
-    require_manual_confirmation: bool,
 }
 
-/// 允许模拟的非弹幕互动。弹幕始终允许。
+/// 练习时观众可以有的非弹幕互动。弹幕始终允许。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Channels {
@@ -231,63 +215,6 @@ pub struct Toggle {
     pub enabled: bool,
 }
 
-/// 一条互动从生成到处理的记录，供复盘使用。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GenerationRecord {
-    pub id: String,
-    pub happened_at: String,
-    #[serde(default)]
-    pub kind: InteractionKind,
-    pub content: String,
-    #[serde(default)]
-    pub audience_name: String,
-    pub audience_group_name: String,
-    pub trigger_reason: String,
-    pub status: RecordStatus,
-    pub risk_tags: Vec<String>,
-    pub similarity: u8,
-    /// 处理结果说明，例如拦截原因。
-    #[serde(rename = "userFeedback")]
-    pub note: String,
-    /// 演练数据，不参与记忆写回。
-    #[serde(default)]
-    pub demo: bool,
-    /// 所属场次的开播时间（毫秒）。旧记录没有，读作 0。
-    #[serde(default)]
-    pub session: u64,
-    /// 场次内的话轮序号。
-    #[serde(default)]
-    pub turn: u64,
-    /// 这条互动在回应的话；救场和旧记录为空。
-    #[serde(default)]
-    pub quote: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordStatus {
-    Adopted,
-    Rewritten,
-    Ignored,
-    Blocked,
-    Pending,
-    Prompted,
-}
-
-impl RecordStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Adopted => "已上屏",
-            Self::Rewritten => "改写上屏",
-            Self::Ignored => "已忽略",
-            Self::Blocked => "已拦截",
-            Self::Pending => "待审核",
-            Self::Prompted => "仅提词",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
@@ -302,10 +229,15 @@ pub struct AppSettings {
     pub appearance: Appearance,
     pub echo_live_url: String,
     pub echo_live_auto_connect: bool,
-    /// 直播时用麦克风听主播说话；没有下载识别模型时不生效。
+    /// 练习和直播时用麦克风听主播说话；没有下载识别模型时不生效。
     pub voice_input: bool,
     /// 麦克风名称，空为系统默认。
     pub microphone: String,
+    /// 练习时也显示提词板。
+    pub prompter_in_practice: bool,
+    pub always_on_top: bool,
+    /// 其他窗口在前面时也响应快捷键。
+    pub global_hotkeys: bool,
 }
 
 impl Default for AppSettings {
@@ -316,6 +248,9 @@ impl Default for AppSettings {
             echo_live_auto_connect: false,
             voice_input: true,
             microphone: String::new(),
+            prompter_in_practice: false,
+            always_on_top: false,
+            global_hotkeys: false,
         }
     }
 }
@@ -329,8 +264,8 @@ fn default_silence_seconds() -> u16 {
 }
 
 impl LiveAssistConfig {
-    /// 保证引用有效、数值在界内，并吸收旧版字段。返回旧版混存的生成记录。
-    pub fn normalize(&mut self) -> Vec<GenerationRecord> {
+    /// 保证引用有效、数值在界内，并吸收旧版字段。返回旧版混存的互动记录。
+    pub fn normalize(&mut self) -> Vec<Value> {
         let defaults = default_config();
         if self.plans.is_empty() {
             self.plans = defaults.plans;
@@ -358,7 +293,11 @@ impl LiveAssistConfig {
             .filter(|topic| topic.enabled)
             .map(|topic| topic.id.as_str())
             .collect();
+        let shared_outline = std::mem::take(&mut self.outline);
         for plan in &mut self.plans {
+            if plan.outline == StreamOutline::default() {
+                plan.outline = shared_outline.clone();
+            }
             plan.audience_group_ids
                 .retain(|id| groups.contains(&id.as_str()));
             plan.topic_card_ids
@@ -384,13 +323,7 @@ impl LiveAssistConfig {
         }
 
         let safety = &mut self.safety;
-        if std::mem::take(&mut safety.require_manual_confirmation)
-            && safety.output_mode == OutputMode::AutoAssist
-        {
-            safety.output_mode = OutputMode::ManualReview;
-        }
         safety.max_generated_per_minute = safety.max_generated_per_minute.clamp(1, 30);
-        safety.max_consecutive_per_topic = safety.max_consecutive_per_topic.clamp(1, 10);
         if safety.silence_trigger_seconds != 0 {
             safety.silence_trigger_seconds = safety.silence_trigger_seconds.clamp(15, 300);
         }
@@ -421,12 +354,12 @@ impl LiveAssistConfig {
             .filter(move |topic| ids.contains(&topic.id))
     }
 
-    /// 候选里不允许原样出现的词：方案禁聊、大纲禁止跑偏、禁用梗、话题不宜内容。
+    /// 观众和提词都不能出现的词：方案禁聊、大纲禁止跑偏、禁用梗、话题不宜内容。
     pub fn banned_phrases(&self) -> Vec<&str> {
-        self.current_plan()
-            .banned_topics
+        let plan = self.current_plan();
+        plan.banned_topics
             .iter()
-            .chain(&self.outline.forbidden_detours)
+            .chain(&plan.outline.forbidden_detours)
             .chain(&self.meme_library.disabled_memes)
             .chain(
                 self.active_topics()
@@ -439,12 +372,6 @@ impl LiveAssistConfig {
 }
 
 impl SafetyConfig {
-    pub fn rule_enabled(&self, id: &str) -> bool {
-        self.basic_rules
-            .iter()
-            .any(|rule| rule.id == id && rule.enabled)
-    }
-
     pub fn filter_enabled(&self, id: &str) -> bool {
         self.quality_filters
             .iter()
@@ -473,7 +400,6 @@ pub fn new_group(id: String) -> AudienceGroup {
         praise_rate: 30,
         meme_rate: 20,
         roast_rate: 5,
-        topic_rate: 30,
         silence_trigger_rate: 40,
         language_styles: vec!["弹幕腔".into()],
         boundary_rules: vec![],
@@ -490,6 +416,9 @@ pub fn new_topic(id: String) -> TopicCard {
         stage: TopicStage::Middle,
         recommended_danmaku: vec![],
         host_talking_point: String::new(),
+        story_points: vec![],
+        questions: vec![],
+        leads: vec![],
         unsuitable_content: vec![],
         enabled: true,
     }
@@ -505,7 +434,6 @@ pub fn default_config() -> LiveAssistConfig {
             praise_rate: 55,
             meme_rate: 28,
             roast_rate: 8,
-            topic_rate: 24,
             silence_trigger_rate: 50,
             language_styles: strings(["弹幕腔", "克制"]),
             memory_scope: MemoryScope::RoomMemes,
@@ -520,7 +448,6 @@ pub fn default_config() -> LiveAssistConfig {
             praise_rate: 20,
             meme_rate: 12,
             roast_rate: 4,
-            topic_rate: 34,
             silence_trigger_rate: 30,
             language_styles: strings(["普通路人", "认真"]),
             ..new_group("group-passerby".into())
@@ -532,7 +459,6 @@ pub fn default_config() -> LiveAssistConfig {
             question_rate: 70,
             praise_rate: 18,
             meme_rate: 18,
-            topic_rate: 58,
             silence_trigger_rate: 82,
             language_styles: strings(["克制", "熟人"]),
             memory_scope: MemoryScope::LastSession,
@@ -580,7 +506,6 @@ pub fn default_config() -> LiveAssistConfig {
         outline: StreamOutline::default(),
         meme_library: MemeLibrary::default(),
         safety: SafetyConfig {
-            output_mode: OutputMode::ManualReview,
             basic_rules: toggles([
                 ("no_host_attack", "禁止攻击主播"),
                 ("no_viewer_attack", "禁止攻击真实观众"),
@@ -599,10 +524,8 @@ pub fn default_config() -> LiveAssistConfig {
                 ("spam_limit", "刷屏过滤"),
             ]),
             max_generated_per_minute: 8,
-            max_consecutive_per_topic: 3,
             silence_trigger_seconds: default_silence_seconds(),
             channels: Channels::default(),
-            require_manual_confirmation: false,
         },
         generation_records: vec![],
     }
@@ -631,7 +554,6 @@ mod tests {
         let mut config = default_config();
         assert!(config.normalize().is_empty());
         assert_eq!(config, default_config());
-        assert_eq!(config.safety.output_mode, OutputMode::ManualReview);
     }
 
     #[test]
@@ -648,17 +570,26 @@ mod tests {
     }
 
     #[test]
-    fn legacy_manual_confirmation_wins_over_auto_output() {
+    fn a_shared_outline_moves_into_plans_without_one() {
         let mut config = default_config();
-        config.safety.output_mode = OutputMode::AutoAssist;
-        config.safety.require_manual_confirmation = true;
+        let written = StreamOutline {
+            opening: "自己写的".into(),
+            ..StreamOutline::default()
+        };
+        config.plans.push(LivePlan {
+            id: "second".into(),
+            outline: written.clone(),
+            ..LivePlan::default()
+        });
+        config.outline.opening = "旧的共用开场".into();
         config.normalize();
-        assert_eq!(config.safety.output_mode, OutputMode::ManualReview);
+        assert_eq!(config.plans[0].outline.opening, "旧的共用开场");
+        assert_eq!(config.plans[1].outline, written);
 
-        // 归一化之后用户再选自动上屏，不会被旧开关改回去。
-        config.safety.output_mode = OutputMode::AutoAssist;
+        // 迁移只发生一次：之后清空大纲不会再被填回来。
+        config.plans[0].outline = StreamOutline::default();
         config.normalize();
-        assert_eq!(config.safety.output_mode, OutputMode::AutoAssist);
+        assert_eq!(config.plans[0].outline, StreamOutline::default());
     }
 
     #[test]

@@ -12,7 +12,7 @@ fn local(ms: u64) -> DateTime<Local> {
     DateTime::from(UNIX_EPOCH + std::time::Duration::from_millis(ms))
 }
 
-/// 时间线用的短时间，例如 `20:41`。
+/// 短时间，例如 `20:41`。
 pub fn time_label(ms: u64) -> String {
     local(ms).format("%H:%M").to_string()
 }

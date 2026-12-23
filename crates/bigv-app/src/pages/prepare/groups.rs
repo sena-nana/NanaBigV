@@ -1,4 +1,4 @@
-//! 观众组：谁在说话、怎么说、多久说一次。所有方案共用。
+//! 观众组：谁在说话、怎么说、多爱说话。所有方案共用。
 
 use super::{form, title_row};
 use crate::model::{Msg, Removal};
@@ -82,7 +82,7 @@ pub fn editor(ui: Ui, id: &str) -> AnyView {
                     ),
                     setting(
                         "知道什么",
-                        "决定模型能用哪些记忆",
+                        "决定他们能用哪些记忆",
                         choices(
                             &MemoryScope::ALL.map(|scope| (scope, scope.label())),
                             move || {
@@ -125,25 +125,24 @@ pub fn editor(ui: Ui, id: &str) -> AnyView {
                 ],
             ),
             settings_group(
-                Some("说什么、多久说一次".into()),
+                Some("性格倾向".into()),
                 vec![
                     percent(
-                        "活跃度",
-                        "被选中发言的机会",
+                        "话多",
+                        "只是倾向，说不说仍看你讲得怎么样",
                         group.frequency,
                         set!(frequency),
                     ),
                     percent(
-                        "冷场时活跃度",
+                        "安静时先开口",
                         "",
                         group.silence_trigger_rate,
                         set!(silence_trigger_rate),
                     ),
-                    percent("提问", "", group.question_rate, set!(question_rate)),
-                    percent("捧场", "", group.praise_rate, set!(praise_rate)),
-                    percent("接梗", "", group.meme_rate, set!(meme_rate)),
-                    percent("轻吐槽", "", group.roast_rate, set!(roast_rate)),
-                    percent("围绕话题卡", "", group.topic_rate, set!(topic_rate)),
+                    percent("爱提问", "", group.question_rate, set!(question_rate)),
+                    percent("爱夸人", "", group.praise_rate, set!(praise_rate)),
+                    percent("爱接梗", "", group.meme_rate, set!(meme_rate)),
+                    percent("爱吐槽", "", group.roast_rate, set!(roast_rate)),
                 ],
             ),
         ))

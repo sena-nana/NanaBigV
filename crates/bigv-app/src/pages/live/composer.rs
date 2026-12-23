@@ -1,17 +1,15 @@
-//! 输入卡片：主播刚说的话，以及冷场时的救急按钮。
+//! 麦克风和手动输入：主播说的话从这里进来。
 
 use super::floating;
 use crate::model::Msg;
 use crate::ui::Ui;
 use crate::voice::{Microphone, VoiceModel};
-use crate::widgets::{note, press, row_of};
-use bigv_core::planner::Rescue;
+use crate::widgets::row_of;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
-use nana_ui::runtime::view::{IntoView, WhenExt, button, spinner, widget};
+use nana_ui::runtime::view::{IntoView, icon_button, widget};
 use nana_ui::runtime::{
-    Button, ControlSize, IconButton, LengthSpec, SemanticColorRole, SemanticPaint, Stack,
-    TextInput, TextSubmitted,
+    ControlSize, IconButton, LengthSpec, SemanticColorRole, SemanticPaint, TextInput, TextSubmitted,
 };
 use nana_ui::theme::SpacingStep;
 use std::sync::Arc;
@@ -19,7 +17,7 @@ use std::sync::Arc;
 pub fn view(ui: Ui) -> impl IntoView {
     let submit = move |text: &str| {
         if !text.trim().is_empty() {
-            ui.send(Msg::Voice(text.to_string()));
+            ui.send(Msg::Say(text.to_string()));
             ui.voice_draft.set(String::new());
         }
     };
@@ -35,43 +33,32 @@ pub fn view(ui: Ui) -> impl IntoView {
     input.style.interaction.hovered = flat;
     input.style.interaction.focused = flat;
     input.style_override = true;
-    widget(
-        floating(SemanticColorRole::Border)
-            .gap_step(SpacingStep::Xs)
-            .padding(8.0),
-    )
-    .children((
-        widget(input)
-            .label(Some(Arc::from("主播语音文本")))
-            .placeholder(move || {
-                Arc::<str>::from(match ui.voice.get().microphone {
-                    Microphone::Off | Microphone::Failed(_) => "主播刚说的话，回车提交",
-                    Microphone::Opening => "正在打开麦克风…",
-                    Microphone::Listening => "正在听主播说话，也可以打字后回车提交",
-                    Microphone::Speaking => "主播正在说话…",
-                })
-            })
-            .model(ui.voice_draft)
-            .on_submit(move |event: &TextSubmitted| submit(&event.value.to_string()))
-            .width(Some(LengthSpec::Fill)),
+    let paused = move || ui.session.get().is_none_or(|session| session.paused);
+    widget(floating(SemanticColorRole::Border).padding(6.0)).children(
         row_of(SpacingStep::Xs).children((
-            widget(Stack::row(0.0).shrink(0.0).padding_xy(8.0, 0.0)).children(note("冷场救急")),
-            rescue(ui),
-            widget(Stack::spacer()),
-            ui.generating.then_show(|| {
-                row_of(SpacingStep::Sm)
-                    .width(None::<LengthSpec>)
-                    .flex_shrink(Some(0.0))
-                    .children((spinner(), note("正在生成")))
-            }),
             microphone(ui),
-            button("提交")
-                .kind(ButtonKind::Primary)
-                .bind(|button: &mut Button| button.icon = Some(icons::SEND))
-                .disabled(move || ui.voice_draft.with(|draft| draft.trim().is_empty()))
-                .on_activate(move || submit(&ui.voice_draft.get_untracked())),
+            widget(input)
+                .label(Some(Arc::from("你说的话")))
+                .placeholder(move || {
+                    Arc::<str>::from(match ui.voice.get().microphone {
+                        _ if paused() => "已暂停",
+                        Microphone::Off | Microphone::Failed(_) => "输入你说的话，回车发出",
+                        Microphone::Opening => "正在打开麦克风…",
+                        Microphone::Listening => "正在听你说话，也可以打字",
+                        Microphone::Speaking => "听到你在说话…",
+                    })
+                })
+                .disabled(paused)
+                .model(ui.voice_draft)
+                .on_submit(move |event: &TextSubmitted| submit(&event.value.to_string()))
+                .flex_grow(Some(1.0))
+                .flex_shrink(Some(1.0))
+                .width(None::<LengthSpec>),
+            icon_button(icons::SEND, "发出")
+                .on_activate(move || submit(&ui.voice_draft.get_untracked()))
+                .disabled(move || ui.voice_draft.with(|draft| draft.trim().is_empty())),
         )),
-    ))
+    )
 }
 
 fn microphone(ui: Ui) -> impl IntoView {
@@ -84,11 +71,9 @@ fn microphone(ui: Ui) -> impl IntoView {
         .label(move || {
             Arc::<str>::from(match state() {
                 Microphone::Failed(_) => "重新打开麦克风",
-                _ if on() => "停止听主播说话",
-                _ if ui.voice.with(|voice| voice.model != VoiceModel::Ready) => {
-                    "下载识别模型，自动听主播说话"
-                }
-                _ => "听主播说话",
+                _ if on() => "关闭麦克风",
+                _ if ui.voice.with(|voice| voice.model != VoiceModel::Ready) => "安装语音识别",
+                _ => "打开麦克风",
             })
         })
         .bind(move |button: &mut IconButton| {
@@ -105,31 +90,4 @@ fn microphone(ui: Ui) -> impl IntoView {
             };
         })
         .on_activate(move || ui.send(Msg::ToggleVoiceInput))
-}
-
-fn rescue(ui: Ui) -> impl IntoView {
-    let disabled =
-        move || ui.session.get().is_none_or(|session| session.paused) || ui.generating.get();
-    Rescue::ALL
-        .into_iter()
-        .map(|rescue| {
-            let icon = match rescue {
-                Rescue::Question => icons::HELP_CIRCLE,
-                Rescue::Praise => icons::HEART,
-                Rescue::Passerby => icons::USER,
-                Rescue::Roast => icons::MOOD_WINK,
-            };
-            press(
-                widget(
-                    Button::new(rescue.label())
-                        .icon(icon)
-                        .kind(ButtonKind::Menu)
-                        .size(ControlSize::Small),
-                )
-                .disabled(disabled),
-                ui,
-                move || Msg::Rescue(rescue),
-            )
-        })
-        .collect::<Vec<_>>()
 }

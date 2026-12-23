@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use bigv_app::app::App;
+use bigv_app::app::{App, MINIMUM};
 use nana_ui::{
     ApplicationIdentity, DiagnosticsConfig, HostedRunError, NanaApplication, RuntimeApplication,
     WindowDescriptor, register_application_icon,
@@ -22,7 +22,7 @@ fn main() -> Result<(), HostedRunError> {
         .run::<RuntimeApplication<App>>(
             WindowDescriptor::new("NaNaBigV")
                 .initial_size(760.0, 840.0)
-                .minimum_size(720.0, 600.0)
+                .minimum_size(MINIMUM.0, MINIMUM.1)
                 .persist_key("main"),
         )
 }

@@ -16,5 +16,13 @@ nana-app-icon.workspace = true
 nana-ui = { workspace = true, features = ["hosted", "bundled-fonts", "icons-tabler", "no-default-app-icon"] }
 nana-ui-platform.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [build-dependencies]
 nana-app-icon = { workspace = true, features = ["embed"] }

@@ -1,19 +1,20 @@
 //! 应用状态：把界面消息变成引擎调用、后台任务和落盘，再把结果发布给界面。
 
+use crate::hotkeys::Hotkeys;
 use crate::navigation::{Page, Place};
-use crate::ui::{EchoStatus, Sender, Task, Ui};
+use crate::ui::{BilibiliStatus, EchoStatus, Prompting, Sender, Task, Ui};
 use crate::voice::{Microphone, Report, VoiceInput};
+use bigv_core::bilibili::{BilibiliConnection, BilibiliEvent, Credentials};
 use bigv_core::clock::{date_time_label, duration_label, now_ms};
 use bigv_core::config::{AppSettings, LiveAssistConfig};
-use bigv_core::demo;
 use bigv_core::echo_live::{EchoLiveConnection, EchoLiveEvent};
-use bigv_core::engine::{GenerationJob, LiveEngine, Unsaved};
+use bigv_core::engine::{Job, LiveEngine, Mode, Unsaved};
 use bigv_core::memory::{
     MemoryLayer, MemoryStability, MemoryStoreSnapshot, MemoryWrite, MemoryWriteStatus,
 };
-use bigv_core::planner::Rescue;
 use bigv_core::provider::{self, ProviderConfig};
 use bigv_core::storage::Storage;
+use bigv_core::transcript::Source;
 use std::thread;
 
 /// 编辑后停顿多久落盘。
@@ -24,33 +25,30 @@ type Edit<T> = Box<dyn FnOnce(&mut T) + Send>;
 pub enum Msg {
     Open(Page),
 
-    StartLive,
-    StartDemo,
-    EndLive,
+    Start(Mode),
+    /// 切到这份方案并开始。
+    StartWithPlan(Mode, String),
+    End,
     SetPaused(bool),
     TogglePaused,
-    Voice(String),
-    Rescue(Rescue),
-    NextTopic,
-
-    Focus(u64),
-    FocusNext(i32),
-    Adopt(u64),
-    AdoptFocused,
-    Ignore(u64),
-    IgnoreFocused,
-    BeginRewrite,
-    CancelRewrite,
-    Rewrite(String),
-    RememberAudience(u64),
-
-    /// 切到这份方案并开播。
-    StartWithPlan(String),
+    /// 手动输入的主播说的话。
+    Say(String),
+    /// 把这位 Agent 观众记为熟客。
+    RememberAudience(String),
+    /// 换一批提词。
+    NextDirection,
+    /// 标记或取消“本场讲过”。
+    ToggleCovered(String),
+    SetCompact(bool),
+    HotkeysTaken(Vec<&'static str>),
+    /// 分析一场练习，或失败后重试。
+    Analyse(u64),
 
     EditConfig(Edit<LiveAssistConfig>),
     EditMemory(Edit<MemoryStoreSnapshot>),
     EditSettings(Edit<AppSettings>),
     EditProvider(Edit<ProviderConfig>),
+    EditCredentials(Edit<Credentials>),
     AddFact(String),
     AddHostMemory(String),
     ResolveMemory {
@@ -65,7 +63,7 @@ pub enum Msg {
     ProviderTested(Result<String, String>),
     ListModels,
     ModelsListed(Result<Vec<String>, String>),
-    Generated {
+    JobDone {
         id: u64,
         result: Result<String, String>,
     },
@@ -83,6 +81,13 @@ pub enum Msg {
         event: EchoLiveEvent,
     },
 
+    ConnectBilibili,
+    DisconnectBilibili,
+    Bilibili {
+        connection: u64,
+        event: BilibiliEvent,
+    },
+
     DismissProblem,
 }
 
@@ -93,25 +98,21 @@ pub enum Removal {
     Topic(String),
     Group(String),
     Memory(String),
-    Records,
+    Practice(u64),
     VoiceModel,
 }
 
 impl Removal {
     pub fn copy(&self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Plan(_) => (
-                "删除方案",
-                "观众组和话题卡会保留，其他方案不受影响。",
-                "删除",
-            ),
-            Self::Topic(_) => ("删除话题卡", "所有方案都会移除这张话题卡。", "删除"),
+            Self::Plan(_) => ("删除方案", "观众组和话题会保留，其他方案不受影响。", "删除"),
+            Self::Topic(_) => ("删除话题", "所有方案都会移除这个话题。", "删除"),
             Self::Group(_) => ("删除观众组", "所有方案都会移除这个观众组。", "删除"),
             Self::Memory(_) => ("删除记忆", "之后的生成不再参考它，无法撤销。", "删除"),
-            Self::Records => (
-                "清空互动记录",
-                "只清空记录，不影响长期记忆，无法撤销。",
-                "清空",
+            Self::Practice(_) => (
+                "删除这场练习",
+                "文字稿、观众反应和分析都会删除，无法撤销。",
+                "删除",
             ),
             Self::VoiceModel => ("删除识别模型", "之后要重新下载才能识别主播语音。", "删除"),
         }
@@ -121,14 +122,13 @@ impl Removal {
 pub struct Model {
     engine: LiveEngine,
     provider: ProviderConfig,
+    credentials: Credentials,
     settings: AppSettings,
     storage: Storage,
     send: Sender,
 
     page: Page,
-    focused: Option<u64>,
-    rewriting: Option<u64>,
-    rewrite_error: Option<String>,
+    compact: bool,
     removal: Option<Removal>,
     problems: Vec<String>,
     probe: Task<String>,
@@ -137,12 +137,16 @@ pub struct Model {
     echo: Option<EchoLiveConnection>,
     echo_id: u64,
     echo_status: EchoStatus,
+    bilibili: Option<BilibiliConnection>,
+    bilibili_id: u64,
+    bilibili_status: BilibiliStatus,
     voice: VoiceInput,
-    /// 下一句演练台词的序号和时间。
-    demo_next: Option<(usize, u64)>,
+    hotkeys: Option<Hotkeys>,
+    hotkeys_taken: Vec<&'static str>,
 
     unsaved: Unsaved,
     provider_unsaved: bool,
+    credentials_unsaved: bool,
     settings_unsaved: bool,
     edited_at: u64,
 }
@@ -153,7 +157,7 @@ impl Model {
         let engine = LiveEngine::new(
             loaded.config,
             loaded.memory,
-            loaded.records,
+            loaded.practices,
             loaded.provider.is_ready(),
             now,
         );
@@ -161,13 +165,12 @@ impl Model {
         let mut model = Self {
             engine,
             provider: loaded.provider,
+            credentials: loaded.bilibili,
             settings: loaded.settings,
             storage,
             send,
             page: Page::Live,
-            focused: None,
-            rewriting: None,
-            rewrite_error: None,
+            compact: false,
             removal: None,
             problems: loaded.problems,
             probe: Task::Idle,
@@ -175,13 +178,19 @@ impl Model {
             echo: None,
             echo_id: 0,
             echo_status: EchoStatus::Off,
+            bilibili: None,
+            bilibili_id: 0,
+            bilibili_status: BilibiliStatus::Off,
             voice,
-            demo_next: None,
+            hotkeys: None,
+            hotkeys_taken: vec![],
             unsaved: Unsaved::default(),
             provider_unsaved: false,
+            credentials_unsaved: false,
             settings_unsaved: false,
             edited_at: 0,
         };
+        model.apply_settings(now);
         if model.settings.echo_live_auto_connect {
             model.connect_echo_live();
         }
@@ -192,24 +201,18 @@ impl Model {
         &self.settings
     }
 
+    pub fn compact(&self) -> bool {
+        self.compact
+    }
+
     /// 是否需要定时唤醒：直播中，或有改动等待落盘。
     pub fn needs_tick(&self) -> bool {
         self.engine.session().is_some() || self.has_unsaved()
     }
 
     pub fn tick(&mut self, now: u64) {
-        let job = self.engine.tick(now);
-        self.run(job);
-        if let Some((index, at)) = self.demo_next
-            && now >= at
-            && self.engine.session().is_some_and(|session| !session.paused)
-        {
-            self.demo_next = demo::line(index).map(|line| {
-                let job = self.engine.submit_voice(line, now);
-                self.run(job);
-                (index + 1, now + demo::INTERVAL_MS)
-            });
-        }
+        self.engine.tick(now);
+        self.run_jobs();
         self.collect_unsaved(now);
         if self.has_unsaved() && now.saturating_sub(self.edited_at) >= SAVE_DELAY_MS {
             self.save();
@@ -225,77 +228,44 @@ impl Model {
                 self.page = page;
             }
 
-            Msg::StartLive => self.engine.start(false, now),
-            Msg::StartDemo => {
-                self.engine.start(true, now);
-                self.demo_next = Some((0, now));
-                self.page = Page::Live;
+            Msg::Start(mode) => self.start(mode, now),
+            Msg::StartWithPlan(mode, id) => {
+                self.engine
+                    .update_config(|config| config.current_plan_id = id, now);
+                self.start(mode, now);
             }
-            Msg::EndLive => {
-                self.engine.end(now);
-                self.demo_next = None;
+            Msg::End => {
+                if let Some(id) = self.engine.end(now) {
+                    self.page = Page::Manage(Place::Practice(Some(id)));
+                }
+                self.compact = false;
+                self.disconnect_bilibili();
             }
-            Msg::SetPaused(paused) => self.set_paused(paused, now),
+            Msg::SetPaused(paused) => self.engine.set_paused(paused, now),
             Msg::TogglePaused => {
                 if let Some(session) = self.engine.session() {
-                    self.set_paused(!session.paused, now);
+                    self.engine.set_paused(!session.paused, now);
                 }
             }
-            Msg::Voice(text) => self.submit_voice(&text, now),
-            Msg::Rescue(rescue) => {
-                let job = self.engine.rescue(rescue, now);
-                self.run(job);
+            Msg::Say(text) => self.engine.submit_host(Source::Voice, &text, now),
+            Msg::RememberAudience(name) => self.engine.remember_audience(&name, now),
+            Msg::NextDirection => self.engine.next_direction(now),
+            Msg::ToggleCovered(topic) => self.engine.toggle_covered(&topic, now),
+            Msg::SetCompact(compact) => {
+                self.compact = compact && self.engine.session().is_some();
             }
-            Msg::NextTopic => self.engine.next_topic(now),
+            Msg::HotkeysTaken(taken) => {
+                if self.hotkeys.is_some() {
+                    self.hotkeys_taken = taken;
+                }
+            }
+            Msg::Analyse(id) => self.engine.analyse(id),
 
-            Msg::Focus(id) => self.focus(Some(id)),
-            Msg::FocusNext(step) => {
-                let pending = self.engine.pending();
-                let index = pending
-                    .iter()
-                    .position(|item| Some(item.id) == self.focused);
-                let next = index
-                    .and_then(|index| index.checked_add_signed(step as isize))
-                    .and_then(|index| pending.get(index))
-                    .map(|item| item.id);
-                if next.is_some() {
-                    self.focus(next);
-                }
-            }
-            Msg::Adopt(id) => self.engine.adopt(id, now),
-            Msg::AdoptFocused => {
-                if let Some(id) = self.focused.filter(|_| self.rewriting.is_none()) {
-                    self.engine.adopt(id, now);
-                }
-            }
-            Msg::Ignore(id) => self.engine.ignore(id),
-            Msg::IgnoreFocused => {
-                if let Some(id) = self.focused.filter(|_| self.rewriting.is_none()) {
-                    self.engine.ignore(id);
-                }
-            }
-            Msg::BeginRewrite => self.rewriting = self.focused,
-            Msg::CancelRewrite => self.focus(self.focused),
-            Msg::Rewrite(text) => {
-                if let Some(id) = self.rewriting {
-                    self.rewrite_error = self.engine.rewrite(id, &text, now).err();
-                }
-            }
-            Msg::RememberAudience(id) => {
-                self.engine.remember_audience(id, now);
-            }
-
-            Msg::StartWithPlan(id) => {
-                self.engine
-                    .update_config(|config| config.current_plan_id = id);
-                self.engine.start(false, now);
-                self.page = Page::Live;
-            }
-
-            Msg::EditConfig(edit) => self.engine.update_config(edit),
+            Msg::EditConfig(edit) => self.engine.update_config(edit, now),
             Msg::EditMemory(edit) => self.engine.update_memory(edit),
             Msg::EditSettings(edit) => {
                 edit(&mut self.settings);
+                self.apply_settings(now);
                 self.settings_unsaved = true;
                 self.edited_at = now;
             }
@@ -304,6 +274,11 @@ impl Model {
                 self.engine.set_model_ready(self.provider.is_ready());
                 self.probe = Task::Idle;
                 self.provider_unsaved = true;
+                self.edited_at = now;
+            }
+            Msg::EditCredentials(edit) => {
+                edit(&mut self.credentials);
+                self.credentials_unsaved = true;
                 self.edited_at = now;
             }
             Msg::AddFact(text) => self.confirm_memory(MemoryLayer::LongTermFact, text, now),
@@ -316,7 +291,7 @@ impl Model {
             Msg::CancelRemoval => self.removal = None,
             Msg::ConfirmRemoval => {
                 if let Some(removal) = self.removal.take() {
-                    self.remove(removal);
+                    self.remove(removal, now);
                 }
             }
 
@@ -350,10 +325,7 @@ impl Model {
                 });
             }
             Msg::ModelsListed(result) => self.models = result.into(),
-            Msg::Generated { id, result } => {
-                let job = self.engine.finish_generation(id, result, now);
-                self.run(job);
-            }
+            Msg::JobDone { id, result } => self.engine.finish(id, result, now),
 
             Msg::ToggleVoiceInput => {
                 if !self.voice.ready() {
@@ -371,7 +343,7 @@ impl Model {
             Msg::CancelVoiceDownload => self.voice.cancel_download(),
             Msg::VoiceReport(report) => {
                 if let Some(text) = self.voice.report(report) {
-                    self.submit_voice(&text, now);
+                    self.engine.submit_host(Source::Voice, &text, now);
                 }
             }
 
@@ -386,68 +358,111 @@ impl Model {
                 }
             }
 
+            Msg::ConnectBilibili => self.connect_bilibili(),
+            Msg::DisconnectBilibili => self.disconnect_bilibili(),
+            Msg::Bilibili { connection, event } => {
+                if connection == self.bilibili_id && self.bilibili.is_some() {
+                    self.bilibili_event(event, now);
+                }
+            }
+
             Msg::DismissProblem => {
                 if !self.problems.is_empty() {
                     self.problems.remove(0);
                 }
             }
         }
-        self.follow_session();
+        self.follow_session(now);
+        self.run_jobs();
         self.collect_unsaved(now);
     }
 
-    fn submit_voice(&mut self, text: &str, now: u64) {
-        let job = self.engine.submit_voice(text, now);
-        self.run(job);
+    fn start(&mut self, mode: Mode, now: u64) {
+        self.engine.start(mode, now);
+        self.page = Page::Live;
+        if mode == Mode::Live && !self.bilibili_status.active() && self.credentials.is_ready() {
+            self.connect_bilibili();
+        }
     }
 
-    /// 只在真实直播且未暂停时占用麦克风。
-    fn follow_session(&mut self) {
-        let live = self
-            .engine
-            .session()
-            .is_some_and(|session| !session.paused && !session.demo);
-        let wanted = live && self.settings.voice_input;
+    /// 让设置立刻生效。
+    fn apply_settings(&mut self, now: u64) {
+        self.engine
+            .set_prompter_in_practice(self.settings.prompter_in_practice, now);
+        if !self.settings.global_hotkeys {
+            self.hotkeys = None;
+            self.hotkeys_taken.clear();
+        } else if self.hotkeys.is_none() {
+            self.hotkeys = Hotkeys::listen(self.send.clone());
+        }
+    }
+
+    /// 只在进行中且未暂停时占用麦克风。
+    fn follow_session(&mut self, now: u64) {
+        let running = self.engine.session().is_some_and(|session| !session.paused);
+        let wanted = running && self.settings.voice_input;
         self.voice
             .follow(wanted.then_some(self.settings.microphone.as_str()));
+        let speaking = self.voice.status().microphone == Microphone::Speaking;
+        self.engine.set_speaking(speaking, now);
     }
 
-    fn set_paused(&mut self, paused: bool, now: u64) {
-        self.engine.set_paused(paused, now);
-        if let Some((_, at)) = &mut self.demo_next {
-            *at = now + demo::INTERVAL_MS;
+    fn run_jobs(&mut self) {
+        for job in self.engine.take_jobs() {
+            let (provider, send) = (self.provider.clone(), self.send.clone());
+            thread::spawn(move || {
+                let Job {
+                    id,
+                    system,
+                    prompt,
+                    timeout,
+                } = job;
+                let result = provider::generate_json(provider, system, prompt, timeout);
+                let result = match (result.content, result.error) {
+                    (Some(content), _) => Ok(content),
+                    (None, error) => {
+                        Err(error.map_or_else(|| "没有返回内容".into(), |error| error.message))
+                    }
+                };
+                send(Msg::JobDone { id, result });
+            });
         }
     }
 
-    fn focus(&mut self, id: Option<u64>) {
-        self.focused = id;
-        self.rewriting = None;
-        self.rewrite_error = None;
+    fn connect_bilibili(&mut self) {
+        self.bilibili_id += 1;
+        let (connection, send) = (self.bilibili_id, self.send.clone());
+        self.bilibili_status = BilibiliStatus::Connecting;
+        self.bilibili = Some(BilibiliConnection::open(
+            self.credentials.clone(),
+            move |event| send(Msg::Bilibili { connection, event }),
+        ));
     }
 
-    /// 焦点条目被处理或过期后，移到最早的一条。
-    fn settle_focus(&mut self) {
-        let pending = self.engine.pending();
-        if !pending.iter().any(|item| Some(item.id) == self.focused) {
-            self.focus(pending.first().map(|item| item.id));
-        }
+    fn disconnect_bilibili(&mut self) {
+        self.bilibili = None;
+        self.bilibili_status = BilibiliStatus::Off;
     }
 
-    fn run(&self, job: Option<GenerationJob>) {
-        let Some(GenerationJob { id, prompt }) = job else {
-            return;
-        };
-        let (provider, send) = (self.provider.clone(), self.send.clone());
-        thread::spawn(move || {
-            let result = provider::generate_json(provider, prompt);
-            let result = match (result.content, result.error) {
-                (Some(content), _) => Ok(content),
-                (None, error) => {
-                    Err(error.map_or_else(|| "没有返回内容".into(), |error| error.message))
+    fn bilibili_event(&mut self, event: BilibiliEvent, now: u64) {
+        match event {
+            BilibiliEvent::Connected(name) => {
+                self.bilibili_status = BilibiliStatus::Connected(name, 0);
+            }
+            BilibiliEvent::Reconnecting(reason) => {
+                self.bilibili_status = BilibiliStatus::Reconnecting(reason);
+            }
+            BilibiliEvent::Reaction(reaction) => {
+                if let BilibiliStatus::Connected(_, received) = &mut self.bilibili_status {
+                    *received += 1;
                 }
-            };
-            send(Msg::Generated { id, result });
-        });
+                self.engine.submit_reaction(reaction, now);
+            }
+            BilibiliEvent::Closed(reason) => {
+                self.bilibili = None;
+                self.bilibili_status = reason.map_or(BilibiliStatus::Off, BilibiliStatus::Failed);
+            }
+        }
     }
 
     fn connect_echo_live(&mut self) {
@@ -473,8 +488,7 @@ impl Model {
                 if let EchoStatus::Connected { received, .. } = &mut self.echo_status {
                     *received += 1;
                 }
-                let job = self.engine.submit_echo_live(&text, now);
-                self.run(job);
+                self.engine.submit_host(Source::EchoLive, &text, now);
             }
             EchoLiveEvent::Discarded(reason) => {
                 if let EchoStatus::Connected {
@@ -513,29 +527,33 @@ impl Model {
         });
     }
 
-    fn remove(&mut self, removal: Removal) {
-        match removal {
-            Removal::Plan(id) => self.engine.update_config(|config| {
+    fn remove(&mut self, removal: Removal, now: u64) {
+        let edit: Edit<LiveAssistConfig> = match removal {
+            Removal::Plan(id) => Box::new(move |config| {
                 if config.plans.len() > 1 {
                     config.plans.retain(|plan| plan.id != id);
                 }
             }),
-            Removal::Topic(id) => self.engine.update_config(|config| {
+            Removal::Topic(id) => Box::new(move |config| {
                 config.topic_cards.retain(|topic| topic.id != id);
             }),
-            Removal::Group(id) => self.engine.update_config(|config| {
+            Removal::Group(id) => Box::new(move |config| {
                 if config.audience_groups.len() > 1 {
                     config.audience_groups.retain(|group| group.id != id);
                 }
             }),
-            Removal::Memory(id) => self.engine.update_memory(|memory| memory.forget(&id)),
-            Removal::Records => self.engine.clear_records(),
+            Removal::Memory(id) => {
+                return self.engine.update_memory(|memory| memory.forget(&id));
+            }
+            Removal::Practice(id) => return self.engine.remove_practice(id),
             Removal::VoiceModel => {
                 if let Err(error) = self.voice.remove_model() {
                     self.problems.push(format!("删除识别模型失败：{error}"));
                 }
+                return;
             }
-        }
+        };
+        self.engine.update_config(edit, now);
     }
 
     // ---- 落盘 ----
@@ -544,14 +562,17 @@ impl Model {
         let changed = self.engine.take_unsaved();
         if changed != Unsaved::default() {
             self.unsaved.config |= changed.config;
-            self.unsaved.records |= changed.records;
+            self.unsaved.practices |= changed.practices;
             self.unsaved.memory |= changed.memory;
             self.edited_at = now;
         }
     }
 
     fn has_unsaved(&self) -> bool {
-        self.unsaved != Unsaved::default() || self.provider_unsaved || self.settings_unsaved
+        self.unsaved != Unsaved::default()
+            || self.provider_unsaved
+            || self.credentials_unsaved
+            || self.settings_unsaved
     }
 
     /// 写入所有未保存的改动。失败会显示出来，并在下一次改动时重试。
@@ -562,13 +583,15 @@ impl Model {
                 .config
                 .then(|| self.storage.save_config(self.engine.config())),
             unsaved
-                .records
-                .then(|| self.storage.save_records(self.engine.records())),
+                .practices
+                .then(|| self.storage.save_practices(self.engine.practices())),
             unsaved
                 .memory
                 .then(|| self.storage.save_memory(self.engine.memory())),
             std::mem::take(&mut self.provider_unsaved)
                 .then(|| self.storage.save_provider(&self.provider)),
+            std::mem::take(&mut self.credentials_unsaved)
+                .then(|| self.storage.save_bilibili(&self.credentials)),
             std::mem::take(&mut self.settings_unsaved)
                 .then(|| self.storage.save_settings(&self.settings)),
         ];
@@ -580,38 +603,43 @@ impl Model {
         }
     }
 
-    /// 应用退出前调用：直播中则按正常流程结束本场。
+    /// 应用退出前调用：进行中则按正常流程结束本场。
     pub fn shut_down(&mut self) {
         self.engine.end(now_ms());
         self.collect_unsaved(now_ms());
         self.save();
+        // 等开放平台的项目关掉，否则下次开播要等它过期。
+        if let Some(connection) = self.bilibili.take() {
+            connection.close();
+        }
     }
 
     // ---- 发布 ----
 
     pub fn publish(&mut self, ui: &Ui, now: u64) {
-        self.settle_focus();
         let engine = &mut self.engine;
         let session = engine.session();
         ui.page.set_if_changed(self.page.clone());
         ui.session.set_if_changed(session);
-        ui.elapsed
-            .set_if_changed(session.map_or_else(String::new, |session| {
-                duration_label(now.saturating_sub(session.started_at))
-            }));
-        ui.silence.set_if_changed(engine.silence_ms(now) / 1_000);
-        ui.turns.set_if_changed(engine.turns().to_vec());
-        ui.pending.set_if_changed(engine.pending().to_vec());
-        ui.screen.set_if_changed(engine.screen().to_vec());
-        ui.suggestions
-            .set_if_changed(engine.suggestions().cloned().collect());
-        ui.prompter.set_if_changed(engine.prompter(now));
-        ui.generating.set_if_changed(engine.generating());
-        ui.model_ready.set_if_changed(engine.model_ready());
-        ui.model_error
-            .set_if_changed(engine.model_error().map(String::from));
-        ui.rate_limited.set_if_changed(engine.rate_limited());
-        ui.blocked.set_if_changed(engine.blocked_count());
+        ui.elapsed.set_if_changed(
+            session.map_or_else(String::new, |_| duration_label(engine.elapsed_ms(now))),
+        );
+        ui.lines.set_if_changed(engine.lines().to_vec());
+        ui.prompting.set_if_changed(engine.prompting().then(|| {
+            let prompter = engine.prompter();
+            Prompting {
+                board: prompter.board.clone(),
+                covered: prompter.covered.clone(),
+                busy: prompter.busy(),
+                error: prompter.error.clone(),
+            }
+        }));
+        ui.audience_error
+            .set_if_changed(engine.audience_error().map(String::from));
+        ui.practice_blocker
+            .set_if_changed(engine.practice_blocker());
+        ui.model_ready.set_if_changed(self.provider.is_ready());
+        ui.compact.set_if_changed(self.compact);
         ui.config.set_if_changed(engine.config().clone());
         ui.memory.set_if_changed(engine.memory().clone());
         ui.quarantined.set_if_changed(
@@ -623,16 +651,23 @@ impl Model {
                 .cloned()
                 .collect(),
         );
-        ui.records.set_if_changed(engine.records().to_vec());
+        ui.practices.set_if_changed(engine.practices().to_vec());
+        ui.analyses.set_if_changed(
+            engine
+                .practices()
+                .iter()
+                .filter_map(|practice| Some((practice.id, engine.analysis_state(practice.id)?)))
+                .collect(),
+        );
 
-        ui.focused.set_if_changed(self.focused);
-        ui.rewriting.set_if_changed(self.rewriting.is_some());
-        ui.rewrite_error.set_if_changed(self.rewrite_error.clone());
         ui.settings.set_if_changed(self.settings.clone());
         ui.provider.set_if_changed(self.provider.clone());
         ui.probe.set_if_changed(self.probe.clone());
         ui.models.set_if_changed(self.models.clone());
         ui.echo.set_if_changed(self.echo_status.clone());
+        ui.credentials.set_if_changed(self.credentials.clone());
+        ui.bilibili.set_if_changed(self.bilibili_status.clone());
+        ui.hotkeys_taken.set_if_changed(self.hotkeys_taken.clone());
         ui.voice.set_if_changed(self.voice.status().clone());
         ui.removal.set_if_changed(self.removal.clone());
         ui.problem.set_if_changed(self.problems.first().cloned());

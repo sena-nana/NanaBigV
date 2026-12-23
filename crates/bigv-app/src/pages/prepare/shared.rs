@@ -1,11 +1,11 @@
-//! 所有方案共用的素材：观众组、话题卡、梗库和直播大纲。
+//! 所有方案共用的素材：观众组、话题库和梗库。
 
 use super::{
     add_group, add_topic, form, groups as group_form, open, or_unnamed, topics as topic_form,
 };
 use crate::navigation::Place;
 use crate::ui::Ui;
-use crate::widgets::{action, block, col, grid, note, page, paragraph, plate, words, wrapping};
+use crate::widgets::{action, block, grid, note, page, plate, words, wrapping};
 use bigv_core::config::{LiveAssistConfig, TopicStage};
 use nana_ui::runtime::view::{AnyView, ChipElExt, EachExt, IntoView, chip, computed};
 use nana_ui::theme::SpacingStep;
@@ -27,7 +27,7 @@ struct Catalog {
 
 const GROUPS: Catalog = Catalog {
     title: "观众组",
-    summary: "模拟观众的性格和说话方式。改动对所有方案生效。",
+    summary: "练习时谁来看、什么性格、怎么说话。改动对所有方案生效。",
     add_label: "新建观众组",
     entries: |config| {
         let groups = config.audience_groups.iter();
@@ -41,9 +41,9 @@ const GROUPS: Catalog = Catalog {
 };
 
 const TOPICS: Catalog = Catalog {
-    title: "话题卡",
-    summary: "给主播提词，也让弹幕围绕它提问。改动对所有方案生效。",
-    add_label: "新建话题卡",
+    title: "话题库",
+    summary: "备用的话题和故事，提词板从方案选中的话题里挑。改动对所有方案生效。",
+    add_label: "新建话题",
     entries: |config| {
         let topics = config.topic_cards.iter();
         topics
@@ -93,14 +93,13 @@ fn catalog(ui: Ui, catalog: Catalog, selected: Option<String>) -> impl IntoView 
     )
 }
 
-/// 梗库和直播大纲：都是写给模型看的房间背景。
+/// 梗库：熟悉房间的观众才知道的背景。
 pub fn script(ui: Ui) -> AnyView {
     page(
-        "梗库与大纲".to_string(),
-        "写给模型看的房间背景，对所有方案生效。梗库只有“知道什么”选了“熟悉房间梗”的观众组会用到。"
-            .to_string(),
+        "梗库".to_string(),
+        "对所有方案生效。只有“知道什么”选了“熟悉房间梗”的观众组会用到。".to_string(),
         (),
-        form().children((plate().children(memes(ui)), plate().children(outline(ui)))),
+        form().children(plate().children(memes(ui))),
     )
     .into_any()
 }
@@ -147,50 +146,6 @@ fn memes(ui: Ui) -> impl IntoView {
                 "添加停用的梗，回车确认",
                 move |items| {
                     ui.edit_config(|config| config.meme_library.disabled_memes = items);
-                },
-            ),
-        ),
-    ))
-}
-
-fn outline(ui: Ui) -> impl IntoView {
-    let outline = ui.config.with_untracked(|config| config.outline.clone());
-    col(SpacingStep::Lg).children((
-        block(
-            "大纲：开场",
-            paragraph(outline.opening, "先说什么", move |text| {
-                ui.edit_config(|config| config.outline.opening = text);
-            }),
-        ),
-        block(
-            "大纲：主要内容",
-            paragraph(outline.main_content, "中间播什么", move |text| {
-                ui.edit_config(|config| config.outline.main_content = text);
-            }),
-        ),
-        block(
-            "大纲：收尾",
-            paragraph(outline.closing, "怎么结束", move |text| {
-                ui.edit_config(|config| config.outline.closing = text);
-            }),
-        ),
-        block(
-            "互动点",
-            words(
-                &outline.interaction_points,
-                "例如：投票选地图，回车添加",
-                move |items| {
-                    ui.edit_config(|config| config.outline.interaction_points = items);
-                },
-            ),
-        ),
-        block(
-            "禁止跑偏（命中即拦截）",
-            words(
-                &outline.forbidden_detours,
-                "添加词语，回车确认",
-                move |items| {
-                    ui.edit_config(|config| config.outline.forbidden_detours = items);
                 },
             ),
         ),

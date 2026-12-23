@@ -1,76 +1,46 @@
-//! 候选闸门：硬规则、禁用词和质量过滤。
+//! 观众反应和提词的闸门：硬规则、禁用词和质量过滤。
 //!
-//! 这是本地词表判定，只拦得住明说出来的内容；同样的规则也写进生成提示词，
-//! 由模型先行规避。最终把关仍是人工审核。
+//! 这是本地词表判定，只拦得住明说出来的内容；同样的规则也写进提示词，
+//! 由模型先行规避。内容只给主播自己看，不再逐条人工审核。
 
 use crate::config::LiveAssistConfig;
 use crate::memory::HostProfile;
-use crate::planner::InteractionKind;
 use std::collections::HashSet;
 
-const SIMILAR_BLOCK: u8 = 70;
-const SIMILAR_FLAG: u8 = 45;
+/// 与最近某条相似到这个程度就算重复。
+const SIMILAR: u8 = 70;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Review {
-    /// 拦截原因；`None` 表示可以进入候选。
-    pub blocked: Option<String>,
-    /// 需要操作者留意、因此不自动上屏的标签。
-    pub tags: Vec<String>,
-    /// 与最近内容的最高相似度（0–100）。
-    pub similarity: u8,
-}
-
-/// 生成结果的完整检查。
-pub fn review<'a>(
+/// Agent 观众的一条反应为什么不能出现；`None` 表示可以。
+pub fn blocked_reason<'a>(
     text: &str,
-    kind: InteractionKind,
     config: &LiveAssistConfig,
     host: &HostProfile,
     recent: impl Iterator<Item = &'a str>,
-) -> Review {
-    let mut blocked = violated_rule(text, config, host);
-    let mut tags = Vec::new();
-    if kind != InteractionKind::Danmaku {
-        tags.push("模拟付费".to_string());
+) -> Option<String> {
+    if let Some(rule) = violated_rule(text, config, host) {
+        return Some(rule);
     }
-
     let normalized = normalize(text);
-    let safety = &config.safety;
-    let mut similarity = 0;
-    let mut duplicate = false;
+    let (mut duplicate, mut similar) = (false, false);
     for other in recent {
         let other = normalize(other);
         duplicate |= other == normalized;
-        similarity = similarity.max(similarity_of(&normalized, &other));
+        similar |= similarity_of(&normalized, &other) >= SIMILAR;
     }
-    let mut quality = |id: &str, hit: bool, reason: &str| {
-        if blocked.is_none() && hit && safety.filter_enabled(id) {
-            blocked = Some(reason.to_string());
-        }
-    };
-    quality("duplicate", duplicate, "与最近内容重复");
-    quality(
-        "similar_sentence",
-        similarity >= SIMILAR_BLOCK,
-        "与最近内容过于相似",
-    );
-    quality("over_praise", count(text, &PRAISE) >= 2, "过度夸奖");
-    quality(
-        "robot_tone",
-        count(text, &ROBOT) > 0 || text.chars().count() > 60,
-        "机器人腔或过长",
-    );
-    quality("spam_limit", is_spam(text), "刷屏式重复");
-    if blocked.is_none() && safety.filter_enabled("similar_sentence") && similarity >= SIMILAR_FLAG
-    {
-        tags.push("与近期相似".to_string());
-    }
-    Review {
-        blocked,
-        tags,
-        similarity,
-    }
+    [
+        ("duplicate", duplicate, "与最近内容重复"),
+        ("similar_sentence", similar, "与最近内容过于相似"),
+        ("over_praise", count(text, &PRAISE) >= 2, "过度夸奖"),
+        (
+            "robot_tone",
+            count(text, &ROBOT) > 0 || text.chars().count() > 60,
+            "机器人腔或过长",
+        ),
+        ("spam_limit", is_spam(text), "刷屏式重复"),
+    ]
+    .into_iter()
+    .find(|(id, hit, _)| *hit && config.safety.filter_enabled(id))
+    .map(|(.., reason)| reason.to_string())
 }
 
 /// 不能出现的词：配置里的禁用词，加上主播“不想被问到”的话题。
@@ -85,7 +55,7 @@ pub fn banned_phrases<'a>(config: &'a LiveAssistConfig, host: &'a HostProfile) -
     banned
 }
 
-/// 只检查安全规则和禁用词；操作者改写后的内容用它，不再管质量。
+/// 只检查安全规则和禁用词；提词用它，不管质量。
 pub fn violated_rule(text: &str, config: &LiveAssistConfig, host: &HostProfile) -> Option<String> {
     let lowered = text.to_lowercase();
     if let Some(phrase) = banned_phrases(config, host)
@@ -244,10 +214,9 @@ mod tests {
     use super::*;
     use crate::config::default_config;
 
-    fn check(text: &str, recent: &[&str]) -> Review {
-        review(
+    fn check(text: &str, recent: &[&str]) -> Option<String> {
+        blocked_reason(
             text,
-            InteractionKind::Danmaku,
             &default_config(),
             &HostProfile::default(),
             recent.iter().copied(),
@@ -262,7 +231,7 @@ mod tests {
             "哈哈哈哈",
             "主播歇会儿吧",
         ] {
-            assert_eq!(check(text, &[]).blocked, None, "{text}");
+            assert_eq!(check(text, &[]), None, "{text}");
         }
     }
 
@@ -301,40 +270,19 @@ mod tests {
     #[test]
     fn quality_filters_block_repeats_praise_robot_and_spam() {
         assert_eq!(
-            check("这关真难！", &["这关真难"]).blocked.as_deref(),
+            check("这关真难！", &["这关真难"]).as_deref(),
             Some("与最近内容重复")
         );
         assert_eq!(
-            check("这个思路真的很清楚", &["这个思路真的很清楚啊"])
-                .blocked
-                .as_deref(),
+            check("这个思路真的很清楚", &["这个思路真的很清楚啊"]).as_deref(),
             Some("与最近内容过于相似")
         );
+        assert_eq!(check("太强了太棒了", &[]).as_deref(), Some("过度夸奖"));
+        assert!(check("首先我认为", &[]).is_some());
+        assert_eq!(check("666666666", &[]).as_deref(), Some("刷屏式重复"));
         assert_eq!(
-            check("太强了太棒了", &[]).blocked.as_deref(),
-            Some("过度夸奖")
-        );
-        assert!(check("首先我认为", &[]).blocked.is_some());
-        assert_eq!(
-            check("666666666", &[]).blocked.as_deref(),
+            check("冲鸭冲鸭冲鸭冲鸭", &[]).as_deref(),
             Some("刷屏式重复")
         );
-        assert_eq!(
-            check("冲鸭冲鸭冲鸭冲鸭", &[]).blocked.as_deref(),
-            Some("刷屏式重复")
-        );
-    }
-
-    #[test]
-    fn simulated_spending_is_always_flagged() {
-        let result = review(
-            "荧光棒 x1",
-            InteractionKind::Gift,
-            &default_config(),
-            &HostProfile::default(),
-            [].into_iter(),
-        );
-        assert_eq!(result.blocked, None);
-        assert_eq!(result.tags, ["模拟付费"]);
     }
 }

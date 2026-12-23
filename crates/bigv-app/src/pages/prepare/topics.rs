@@ -1,4 +1,4 @@
-//! 话题卡：给主播提词，也让弹幕围绕它提问。所有方案共用。
+//! 话题库里的一个话题：怎么开头、怎么讲、怎么把观众带进来。所有方案共用。
 
 use super::{form, title_row};
 use crate::model::{Msg, Removal};
@@ -74,13 +74,28 @@ pub fn editor(ui: Ui, id: &str) -> AnyView {
                         ),
                     ),
                     tall(
-                        "主播提词",
-                        "直播时显示在时间线上方",
+                        "怎么开头",
+                        "能直接说出口的一两句；没有模型时提词板原样显示",
                         paragraph(topic.host_talking_point, "", set!(host_talking_point)),
                     ),
                     tall(
-                        "参考弹幕",
-                        "每行一条。模型参考它的问法，本地模板直接使用",
+                        "故事要点",
+                        "每行一条，按讲的顺序",
+                        lines(&topic.story_points, "", set!(story_points)),
+                    ),
+                    tall(
+                        "抛给观众的问题",
+                        "每行一条",
+                        lines(&topic.questions, "", set!(questions)),
+                    ),
+                    tall(
+                        "适合从哪里转过来",
+                        "例如：聊到吃的、有人问近况",
+                        words(&topic.leads, "回车添加", set!(leads)),
+                    ),
+                    tall(
+                        "观众可能会问",
+                        "每行一条，提词板用来判断什么时候该转到这里",
                         lines(&topic.recommended_danmaku, "", set!(recommended_danmaku)),
                     ),
                     tall(

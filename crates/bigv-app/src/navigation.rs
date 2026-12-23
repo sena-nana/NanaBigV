@@ -14,14 +14,16 @@ pub enum Place {
     Groups(Option<String>),
     Topics(Option<String>),
     Script,
-    /// 场次的开播时间。
-    Session(Option<u64>),
+    /// 一场练习的分析和文字稿。
+    Practice(Option<u64>),
     Memory(Layer),
     Voice,
     Model,
-    Output,
+    Pacing,
     Safety,
+    Bilibili,
     EchoLive,
+    Window,
     General,
 }
 

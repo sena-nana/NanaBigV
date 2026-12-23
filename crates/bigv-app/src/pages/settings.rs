@@ -1,9 +1,10 @@
 //! 跨方案共用的设置，每类一页。
 
+use crate::hotkeys::{Hotkey, SUPPORTED};
 use crate::model::Msg;
-use crate::ui::{EchoStatus, Task, Ui};
+use crate::ui::{BilibiliStatus, EchoStatus, Task, Ui};
 use crate::widgets::{action, choices, line_input, note, page, press, row_of, setting, toggle};
-use bigv_core::config::{Appearance, LiveAssistConfig, OutputMode, Toggle};
+use bigv_core::config::{Appearance, LiveAssistConfig, Toggle};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
@@ -17,17 +18,25 @@ use nana_ui::theme::{SpacingRole, SpacingStep};
 use std::sync::Arc;
 
 pub fn model(ui: Ui) -> AnyView {
-    form("生成模型", "写弹幕用的模型。", provider(ui))
+    form(
+        "模型",
+        "扮演观众、练后分析和提词都用它。你说的话和弹幕文字会发给它，观众昵称不发。",
+        provider(ui),
+    )
 }
 
-pub fn output(ui: Ui) -> AnyView {
-    form("输出与节奏", "多久说一次、说多少、怎么上屏。", pacing(ui))
+pub fn pacing(ui: Ui) -> AnyView {
+    form(
+        "练习节奏",
+        "Agent 观众最多说多少、什么时候先开口。",
+        rhythm(ui),
+    )
 }
 
 pub fn safety(ui: Ui) -> AnyView {
     form(
         "安全与质量",
-        "按本地词表拦截，同时写进给模型的要求；含蓄的表达仍可能漏过，请以人工审核为准。",
+        "按本地词表拦截，同时写进给模型的要求；含蓄的表达仍可能漏过。",
         rules(ui),
     )
 }
@@ -35,13 +44,29 @@ pub fn safety(ui: Ui) -> AnyView {
 pub fn echo_live(ui: Ui) -> AnyView {
     form(
         "Echo-Live",
-        "接收主播打字的内容，补充主播语音。",
+        "接收你打字的内容，和说的话一样算数。",
         connection(ui),
     )
 }
 
 pub fn general(ui: Ui) -> AnyView {
-    form("外观与数据", "主题、演练和本机数据。", application(ui))
+    form("外观与数据", "主题和本机数据。", application(ui))
+}
+
+pub fn bilibili(ui: Ui) -> AnyView {
+    form(
+        "B 站直播间",
+        "直播时读取弹幕、礼物、SC 和舰长，只读，不代发。弹幕不保存，昵称只显示在这里，不发给模型。",
+        live_room(ui),
+    )
+}
+
+pub fn window(ui: Ui) -> AnyView {
+    form(
+        "窗口与快捷键",
+        "直播时把提词板放在游戏旁边。",
+        placement(ui),
+    )
 }
 
 pub fn form(title: &str, summary: &str, content: impl IntoView) -> AnyView {
@@ -97,7 +122,7 @@ fn provider(ui: Ui) -> impl IntoView {
         (_, Task::Failed(error)) => (format!("获取模型列表失败：{error}"), true),
         (Task::Done(message), _) => (message, false),
         _ if !ui.model_ready.get() => (
-            "未填完整时使用本地模板生成，内容固定、不会回应具体的话。".to_string(),
+            "没有模型就不能练习；直播时提词板只显示话题库原文。".to_string(),
             false,
         ),
         _ => (String::new(), false),
@@ -216,27 +241,15 @@ fn number(
     )
 }
 
-fn pacing(ui: Ui) -> impl IntoView {
+fn rhythm(ui: Ui) -> impl IntoView {
     let safety = ui.config.with_untracked(|config| config.safety.clone());
-    let screen = settings_group(
-        Some("上屏".into()),
-        vec![setting(
-            "输出方式",
-            "自动上屏时，有风险标签和模拟付费的仍要人工审核",
-            choices(
-                &OutputMode::ALL.map(|mode| (mode, mode.label())),
-                move || ui.config.with(|config| config.safety.output_mode),
-                move |mode| ui.edit_config(move |config| config.safety.output_mode = mode),
-            ),
-        )],
-    );
     let pace = settings_group(
-        Some("节奏".into()),
+        None,
         vec![
             number(
                 ui,
-                "每分钟最多生成",
-                "冷场救急按钮不受限",
+                "每分钟最多",
+                "这是上限；讲得平淡时会更少",
                 "条",
                 f64::from(safety.max_generated_per_minute),
                 (1.0, 30.0),
@@ -244,48 +257,45 @@ fn pacing(ui: Ui) -> impl IntoView {
             ),
             number(
                 ui,
-                "同一话题最多连续",
-                "达到后换下一张话题卡，只有一张时歇一轮",
-                "条",
-                f64::from(safety.max_consecutive_per_topic),
-                (1.0, 10.0),
-                |config, value| config.safety.max_consecutive_per_topic = value as u8,
-            ),
-            number(
-                ui,
-                "安静多久自动救场",
-                "0 表示不自动救场，否则最少 15 秒",
+                "安静多久观众可以先开口",
+                "0 表示一直等你，否则最少 15 秒",
                 "秒",
                 f64::from(safety.silence_trigger_seconds),
                 (0.0, 300.0),
                 |config, value| config.safety.silence_trigger_seconds = value,
             ),
+            toggle(
+                "练习时也显示提词板",
+                "建议先关着练临场反应",
+                move || ui.settings.with(|settings| settings.prompter_in_practice),
+                move |on| ui.edit_settings(move |settings| settings.prompter_in_practice = on),
+            ),
         ],
     );
     let paid = settings_group(
-        Some("模拟付费互动".into()),
+        Some("Agent 观众可以送".into()),
         vec![
             toggle(
-                "模拟礼物",
+                "礼物",
                 "",
                 move || ui.config.with(|config| config.safety.channels.gift),
                 move |on| ui.edit_config(move |config| config.safety.channels.gift = on),
             ),
             toggle(
-                "模拟 SC",
+                "SC",
                 "",
                 move || ui.config.with(|config| config.safety.channels.super_chat),
                 move |on| ui.edit_config(move |config| config.safety.channels.super_chat = on),
             ),
             toggle(
-                "模拟舰长",
+                "舰长",
                 "",
                 move || ui.config.with(|config| config.safety.channels.membership),
                 move |on| ui.edit_config(move |config| config.safety.channels.membership = on),
             ),
         ],
     );
-    (screen, pace, paid)
+    (pace, paid)
 }
 
 fn switches(
@@ -355,7 +365,7 @@ fn connection(ui: Ui) -> impl IntoView {
         vec![
             setting(
                 "地址",
-                "补充主播打字内容；主播一分钟内说过话时不单独触发互动",
+                "Echo-Live 的 WebSocket 地址",
                 line_input(settings.echo_live_url, "ws://127.0.0.1:3000", move |text| {
                     ui.edit_settings(|settings| settings.echo_live_url = text);
                 }),
@@ -389,20 +399,147 @@ fn application(ui: Ui) -> impl IntoView {
                 ),
             ),
             setting(
-                "演练",
-                "用一段预设台词走一遍完整流程，不写入长期记忆",
-                press(
-                    action("开始演练").disabled(move || ui.session.get().is_some()),
-                    ui,
-                    || Msg::StartDemo,
-                ),
-            ),
-            setting(
                 "数据目录",
                 "",
                 path_text(move || Arc::<str>::from(ui.data_dir.get())),
             ),
             setting("版本", "", note(env!("CARGO_PKG_VERSION"))),
         ],
+    )
+}
+
+fn secret(
+    label: &'static str,
+    initial: String,
+    change: impl Fn(String) + Send + 'static,
+) -> impl IntoView {
+    widget(TextInput::new("").secure(true))
+        .label(Some(Arc::from(label)))
+        .model(signal(initial))
+        .on(move |event: &TextChanged| change(event.value.to_string()))
+        .width(Some(LengthSpec::Px(280.0)))
+}
+
+fn live_room(ui: Ui) -> impl IntoView {
+    let credentials = ui.credentials.get_untracked();
+    let ready = move || ui.credentials.with(|credentials| credentials.is_ready());
+    let active = move || ui.bilibili.with(BilibiliStatus::active);
+    let failed = move || match ui.bilibili.get() {
+        BilibiliStatus::Failed(error) | BilibiliStatus::Reconnecting(error) => error,
+        _ => String::new(),
+    };
+    settings_group(
+        None,
+        vec![
+            setting(
+                "Access Key ID",
+                "在 B 站直播开放平台申请，保存在本机",
+                line_input(credentials.access_key_id, "", move |text| {
+                    ui.edit_credentials(|credentials| credentials.access_key_id = text);
+                }),
+            ),
+            setting(
+                "Access Key Secret",
+                "只用来签名，不会发出去",
+                secret(
+                    "Access Key Secret",
+                    credentials.access_key_secret,
+                    move |text| {
+                        ui.edit_credentials(|credentials| credentials.access_key_secret = text);
+                    },
+                ),
+            ),
+            setting(
+                "项目 ID",
+                "在开放平台创建项目后得到的一串数字",
+                line_input(credentials.app_id, "", move |text| {
+                    ui.edit_credentials(|credentials| credentials.app_id = text);
+                }),
+            ),
+            setting(
+                "身份码",
+                "决定读哪个直播间，不要告诉别人",
+                secret("身份码", credentials.auth_code, move |text| {
+                    ui.edit_credentials(|credentials| credentials.auth_code = text);
+                }),
+            ),
+        ],
+    )
+    .footer(
+        row_of(SpacingStep::Md).children((
+            press(
+                button("试着连接")
+                    .kind(ButtonKind::Primary)
+                    .disabled(move || !ready()),
+                ui,
+                || Msg::ConnectBilibili,
+            )
+            .visible(move || !active()),
+            press(action("断开"), ui, || Msg::DisconnectBilibili).visible(active),
+            note(move || match ui.bilibili.get() {
+                BilibiliStatus::Off if ready() => "开始直播时会自动连接。".to_string(),
+                BilibiliStatus::Off => "四项都填好后可以连接。".into(),
+                BilibiliStatus::Connecting => "连接中…".into(),
+                BilibiliStatus::Connected(name, received) => {
+                    format!("已连接 {name} 的直播间，收到 {received} 条。")
+                }
+                BilibiliStatus::Reconnecting(_) => "断线，正在自动重连。".into(),
+                BilibiliStatus::Failed(_) => String::new(),
+            })
+            .visible(move || !matches!(ui.bilibili.get(), BilibiliStatus::Failed(_))),
+            callout(icons::ALERT_TRIANGLE, StatusTone::Danger, failed).quiet(),
+        )),
+    )
+}
+
+fn placement(ui: Ui) -> impl IntoView {
+    let window = settings_group(
+        Some("窗口".into()),
+        vec![
+            toggle(
+                "窗口置顶",
+                "盖在其他窗口上面；独占全屏的游戏仍会盖住它",
+                move || ui.settings.with(|settings| settings.always_on_top),
+                move |on| ui.edit_settings(move |settings| settings.always_on_top = on),
+            ),
+            setting(
+                "窄窗",
+                "提词板打开时，点直播台右上角的收起按钮",
+                note("约 360 宽"),
+            ),
+        ],
+    );
+    let mut rows = vec![
+        setting("换一个提词", "直播台在前面、没有在打字时", note("N")),
+        setting("暂停或继续", "同上", note("P")),
+        setting("离开输入框", "", note("Esc")),
+    ];
+    if SUPPORTED {
+        rows.push(toggle(
+            "全局快捷键",
+            "其他窗口在前面时也响应",
+            move || ui.settings.with(|settings| settings.global_hotkeys),
+            move |on| ui.edit_settings(move |settings| settings.global_hotkeys = on),
+        ));
+        rows.extend(
+            Hotkey::ALL.map(|hotkey| {
+                setting(format!("全局：{}", hotkey.label()), "", note(hotkey.keys()))
+            }),
+        );
+    } else {
+        rows.push(setting("全局快捷键", "", note("只支持 Windows")));
+    }
+    let taken = move || {
+        let taken = ui.hotkeys_taken.get();
+        if taken.is_empty() {
+            String::new()
+        } else {
+            format!("{} 被其他程序占用，没有生效。", taken.join("、"))
+        }
+    };
+    (
+        window,
+        settings_group(Some("快捷键".into()), rows)
+            .footer(callout(icons::ALERT_TRIANGLE, StatusTone::Warning, taken).quiet()),
     )
 }

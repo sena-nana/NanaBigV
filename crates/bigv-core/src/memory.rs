@@ -1,7 +1,7 @@
 //! 四层长期记忆：主播设定、长期互动事实、观众画像、场次摘要。
 //!
-//! 写入只有三个入口：操作者在长期记忆页确认、把已上屏的观众设为熟客、直播结束时
-//! 汇总一次场次摘要。演练数据不写回。
+//! 写入只有三个入口：主播在长期记忆页填写、练习时把某位 Agent 观众记为熟客、
+//! 正式直播结束时写一条场次摘要。练习内容和真实观众都不会自动写入。
 
 use serde::{Deserialize, Serialize};
 
@@ -264,7 +264,7 @@ impl MemoryStoreSnapshot {
         self.store(memory, None);
     }
 
-    /// 把一位上屏过的模拟观众固定为熟客，之后的场次会再出现。
+    /// 把一位 Agent 观众固定为熟客，之后的练习会再出现。
     pub fn remember_audience(&mut self, name: &str, style: &str, now_label: &str) -> bool {
         if self
             .audience_profiles

@@ -38,16 +38,29 @@ pub fn mount(
     Ok((ui, keys))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Compact,
+    Live,
+    Manage,
+}
+
 fn root(ui: Ui) -> impl IntoView {
-    let live = computed(move || ui.page.with(|page| *page == Page::Live));
+    let shown = computed(move || {
+        if ui.compact.get() {
+            Shown::Compact
+        } else if ui.page.with(|page| *page == Page::Live) {
+            Shown::Live
+        } else {
+            Shown::Manage
+        }
+    });
     widget(Stack::fill_column(0.0).surface(SemanticColorRole::Background)).children((
         problem_banner(ui),
-        dynamic(live, move |live| {
-            if *live {
-                pages::live::view(ui).into_any()
-            } else {
-                pages::manage::view(ui).into_any()
-            }
+        dynamic(shown, move |shown| match shown {
+            Shown::Compact => pages::live::compact(ui).into_any(),
+            Shown::Live => pages::live::view(ui).into_any(),
+            Shown::Manage => pages::manage::view(ui).into_any(),
         }),
         removal_dialog(ui),
     ))
@@ -126,14 +139,10 @@ impl Keys {
     fn bind(cx: &mut AppContext, document: DocumentId, ui: Ui) -> Result<Self, FrameworkError> {
         type Make = fn() -> Msg;
         let plain = KeyModifiers::default();
-        let actions: [(&str, &str, Make); 7] = [
-            ("review.adopt", "采用", || Msg::AdoptFocused),
-            ("review.rewrite", "改写", || Msg::BeginRewrite),
-            ("review.ignore", "忽略", || Msg::IgnoreFocused),
-            ("review.next", "下一条", || Msg::FocusNext(1)),
-            ("review.previous", "上一条", || Msg::FocusNext(-1)),
-            ("review.cancel", "回到审核", || Msg::CancelRewrite),
+        let actions: [(&str, &str, Make); 3] = [
+            ("prompter.next", "换一个提词", || Msg::NextDirection),
             ("live.pause", "暂停或继续", || Msg::TogglePaused),
+            ("input.leave", "离开输入框", || Msg::Open(Page::Live)),
         ];
         let anywhere = ContextPredicate::always().none_of([CONTEXT_MODAL]);
         let outside_text = ContextPredicate::always().none_of([CONTEXT_MODAL, CONTEXT_TEXT_INPUT]);
@@ -145,7 +154,7 @@ impl Keys {
                 .map_err(|_| FrameworkError::InvalidInput)?;
             cx.bind_action_handler(id, move |cx| {
                 // 离开输入框，单键快捷键随即可用。
-                if id == "review.cancel" {
+                if id == "input.leave" {
                     cx.clear_focus(document)?;
                 }
                 ui.send(make());
@@ -153,14 +162,9 @@ impl Keys {
             })?;
         }
         let bindings = [
-            ("review.adopt", "Enter", KeyModifiers::primary(), &anywhere),
-            ("review.adopt", "a", plain, &outside_text),
-            ("review.rewrite", "e", plain, &outside_text),
-            ("review.ignore", "x", plain, &outside_text),
-            ("review.next", "ArrowDown", plain, &outside_text),
-            ("review.previous", "ArrowUp", plain, &outside_text),
-            ("review.cancel", "Escape", plain, &anywhere),
+            ("prompter.next", "n", plain, &outside_text),
             ("live.pause", "p", plain, &outside_text),
+            ("input.leave", "Escape", plain, &anywhere),
         ]
         .map(|(id, key, modifiers, when)| {
             KeyBinding::new(id, CapturedStroke::new(key, modifiers)).when(when.clone())
@@ -195,6 +199,7 @@ mod tests {
     use super::*;
     use crate::model::{Model, Removal};
     use crate::navigation::{Layer, Place};
+    use bigv_core::engine::{Mode, PracticeBlocker};
     use bigv_core::storage::Storage;
     use nana_ui::NanaTextShaper;
     use nana_ui::runtime::LayoutViewport;
@@ -203,6 +208,50 @@ mod tests {
     use std::time::Duration;
 
     const T0: u64 = 1_700_000_000_000;
+
+    /// 本地的模型服务：看出是哪种请求，按约定的格式回答。
+    fn model_server() -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                let answer = if body.contains("直播教练") {
+                    r#"{"points":[{"area":"story","line":1,"quote":"把钥匙忘在桌上了","comment":"开头清楚","rewrite":"换个讲法"}],"goals":["早点说结果"]}"#
+                } else if body.contains("提词员") {
+                    r#"{"directions":[{"type":"extend","say":"说说后来怎么进的门"}]}"#
+                } else {
+                    r#"{"messages":[{"id":"v1","text":"后来进去了吗"}]}"#
+                };
+                let answer = format!(
+                    r#"{{"model":"m","choices":[{{"message":{{"content":{answer:?}}}}}]}}"#
+                );
+                let mut stream = reader.into_inner();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        url
+    }
 
     /// 不开窗口的完整界面：消息走真实模型，再回到真实视图。
     struct Bench {
@@ -250,6 +299,25 @@ mod tests {
             self.settle(now);
         }
 
+        fn use_model(&mut self, url: String) {
+            self.send(
+                Msg::EditProvider(Box::new(|provider| {
+                    provider.base_url = url;
+                    provider.api_key = "test".into();
+                    provider.model = "test".into();
+                })),
+                T0,
+            );
+        }
+
+        fn page(&self) -> Page {
+            self.ui.page.get_untracked()
+        }
+
+        fn say(&mut self, text: &str, now: u64) {
+            self.send(Msg::Say(text.into()), now);
+        }
+
         /// 处理后台线程发回的一条消息。
         fn receive(&mut self, now: u64) {
             let message = self.inbox.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -267,17 +335,55 @@ mod tests {
         }
     }
 
+    const STORY: &str = "昨天出门的时候把钥匙忘在桌上了，走到楼下才想起来，物业说开锁师傅要两个小时以后才能到，我就坐在楼梯上一直等，等到天都黑了";
+
     #[test]
-    fn every_page_mounts_with_live_data() {
-        let mut bench = Bench::new("pages", 9001);
-        bench.send(Msg::Voice("这关我卡了两个小时".into()), T0);
-        assert!(!bench.ui.pending.get_untracked().is_empty());
-        let places = [
+    fn a_practice_runs_from_the_first_word_to_the_analysis() {
+        let mut bench = Bench::new("practice", 9001);
+        bench.use_model(model_server());
+        bench.send(Msg::Start(Mode::Practice), T0);
+        assert!(
+            bench.ui.prompting.get_untracked().is_none(),
+            "默认不看提词板"
+        );
+        bench.say(STORY, T0 + 1_000);
+        bench.receive(T0 + 3_000);
+        let lines = bench.ui.lines.get_untracked();
+        assert_eq!(lines[1].text, "后来进去了吗");
+        bench.send(Msg::RememberAudience(lines[1].name.clone()), T0 + 4_000);
+        assert_eq!(bench.ui.memory.get_untracked().audience_profiles.len(), 1);
+
+        bench.send(Msg::End, T0 + 60_000);
+        assert_eq!(bench.page(), Page::Manage(Place::Practice(Some(T0))));
+        assert_eq!(bench.ui.analyses.get_untracked().len(), 1);
+        bench.receive(T0 + 61_000);
+        assert!(bench.ui.analyses.get_untracked().is_empty());
+        let practices = bench.ui.practices.get_untracked();
+        assert_eq!(
+            practices[0].analysis.as_ref().unwrap().goals,
+            ["早点说结果"]
+        );
+
+        // 有分析的练习也能在每一页打开，重启后还在。
+        bench.model.save();
+        let kept = Storage::new(&bench._dir.0).load().practices;
+        assert_eq!(kept, practices);
+        for page in everywhere() {
+            bench.send(Msg::Open(page.clone()), T0);
+            assert_eq!(bench.page(), page);
+        }
+        bench.send(Msg::AskRemoval(Removal::Practice(T0)), T0);
+        bench.send(Msg::ConfirmRemoval, T0);
+        assert!(bench.ui.practices.get_untracked().is_empty());
+    }
+
+    fn everywhere() -> Vec<Page> {
+        [
             Place::Plan(None),
             Place::Groups(None),
             Place::Topics(None),
             Place::Script,
-            Place::Session(None),
+            Place::Practice(None),
             Place::Memory(Layer::Waiting),
             Place::Memory(Layer::Host),
             Place::Memory(Layer::Facts),
@@ -285,15 +391,95 @@ mod tests {
             Place::Memory(Layer::Recaps),
             Place::Voice,
             Place::Model,
-            Place::Output,
+            Place::Pacing,
             Place::Safety,
+            Place::Bilibili,
             Place::EchoLive,
+            Place::Window,
             Place::General,
-        ];
-        for page in places.map(Page::Manage).into_iter().chain([Page::Live]) {
+        ]
+        .map(Page::Manage)
+        .into_iter()
+        .chain([Page::Live])
+        .collect()
+    }
+
+    #[test]
+    fn every_page_mounts_without_any_data_and_while_live() {
+        let mut bench = Bench::new("pages", 9002);
+        for page in everywhere() {
             bench.send(Msg::Open(page.clone()), T0);
-            assert_eq!(bench.ui.page.get_untracked(), page);
+            assert_eq!(bench.page(), page);
         }
+        bench.send(Msg::Start(Mode::Live), T0);
+        bench.say("刚开播，等等大家", T0 + 1_000);
+        for page in everywhere() {
+            bench.send(Msg::Open(page), T0 + 2_000);
+        }
+    }
+
+    #[test]
+    fn practice_waits_for_a_model() {
+        let mut bench = Bench::new("no-model", 9003);
+        bench.send(Msg::Start(Mode::Practice), T0);
+        assert!(bench.ui.session.get_untracked().is_none());
+        assert_eq!(
+            bench.ui.practice_blocker.get_untracked(),
+            Some(PracticeBlocker::NoModel)
+        );
+    }
+
+    #[test]
+    fn real_danmaku_feed_the_board() {
+        use bigv_core::bilibili::BilibiliEvent;
+        use bigv_core::transcript::Reaction;
+        let mut bench = Bench::new("live", 9006);
+        bench.use_model(model_server());
+        bench.send(Msg::Start(Mode::Live), T0);
+        let board = |bench: &Bench| bench.ui.prompting.get_untracked().unwrap().board;
+        assert!(board(&bench).from_library);
+        // 没填密钥就不连接，迟到的事件也不收。
+        let reaction = |connection| Msg::Bilibili {
+            connection,
+            event: BilibiliEvent::Reaction(Reaction {
+                name: "真实观众".into(),
+                text: "钥匙找到没".into(),
+                ..Reaction::default()
+            }),
+        };
+        bench.send(reaction(0), T0);
+        assert!(bench.ui.lines.get_untracked().is_empty());
+
+        // 项目 ID 不是数字，连接在发请求之前就会停下。
+        bench.send(
+            Msg::EditCredentials(Box::new(|credentials| {
+                credentials.app_id = "不是数字".into();
+            })),
+            T0,
+        );
+        bench.send(Msg::ConnectBilibili, T0);
+        bench.send(reaction(1), T0 + 1_000);
+        assert_eq!(bench.ui.lines.get_untracked().len(), 1);
+        while board(&bench).from_library {
+            bench.receive(T0 + 2_000);
+        }
+        assert_eq!(board(&bench).directions[0].say, "说说后来怎么进的门");
+        if bench.ui.bilibili.get_untracked().active() {
+            bench.receive(T0 + 3_000);
+        }
+        assert!(matches!(
+            bench.ui.bilibili.get_untracked(),
+            crate::ui::BilibiliStatus::Failed(_)
+        ));
+
+        bench.send(Msg::SetCompact(true), T0 + 4_000);
+        assert!(bench.ui.compact.get_untracked());
+        bench.send(Msg::NextDirection, T0 + 5_000);
+        assert!(bench.ui.prompting.get_untracked().unwrap().busy);
+        bench.send(Msg::End, T0 + 60_000);
+        assert!(!bench.ui.compact.get_untracked(), "结束后恢复正常窗口");
+        assert_eq!(bench.page(), Page::Live);
+        assert_eq!(bench.ui.memory.get_untracked().session_recaps.len(), 1);
     }
 
     #[test]
@@ -318,72 +504,28 @@ mod tests {
         });
         bench.receive(T0);
         bench.send(Msg::Open(Page::Manage(Place::Plan(None))), T0);
-        bench.send(Msg::StartWithPlan("second".into()), T0);
+        bench.send(Msg::StartWithPlan(Mode::Live, "second".into()), T0);
         assert_eq!(bench.ui.config.get_untracked().current_plan_id, "second");
         assert_eq!(bench.ui.page.get_untracked(), Page::Live);
         assert!(bench.ui.session.get_untracked().is_some());
     }
 
     #[test]
-    fn focus_stays_put_and_moves_on_after_a_decision() {
-        let mut bench = Bench::new("focus", 9002);
-        bench.send(Msg::Voice("今天先聊聊那张地图".into()), T0);
-        let first = bench.ui.focused.get_untracked().unwrap();
-
-        bench.send(Msg::Voice("然后我们继续打第三关".into()), T0 + 10_000);
-        assert_eq!(
-            bench.ui.focused.get_untracked(),
-            Some(first),
-            "新候选不能抢走焦点"
-        );
-        assert!(bench.ui.pending.get_untracked().len() > 1);
-
-        bench.send(Msg::BeginRewrite, T0 + 11_000);
-        bench.send(Msg::AdoptFocused, T0 + 11_000);
-        assert!(
-            bench.ui.screen.get_untracked().is_empty(),
-            "改写时快捷采用不生效"
-        );
-        bench.send(Msg::Rewrite("那张图我也迷路过".into()), T0 + 12_000);
-        assert_eq!(
-            bench.ui.screen.get_untracked()[0].content,
-            "那张图我也迷路过"
-        );
-        assert!(!bench.ui.rewriting.get_untracked());
-        assert_ne!(bench.ui.focused.get_untracked(), Some(first));
-    }
-
-    #[test]
-    fn failed_model_request_falls_back_and_says_so() {
-        let mut bench = Bench::new("provider", 9003);
+    fn a_failed_model_is_reported_and_nobody_pretends_to_answer() {
+        let mut bench = Bench::new("provider", 9010);
         // 端口 9 没有服务，请求会立即失败。
-        bench.send(
-            Msg::EditProvider(Box::new(|provider| {
-                provider.base_url = "http://127.0.0.1:9/v1".into();
-                provider.api_key = "test".into();
-                provider.model = "test".into();
-            })),
-            T0,
-        );
-        bench.send(Msg::Voice("听得到吗".into()), T0);
-        assert!(bench.ui.generating.get_untracked());
+        bench.use_model("http://127.0.0.1:9/v1".into());
+        bench.send(Msg::Start(Mode::Practice), T0);
+        bench.say("听得到吗", T0);
         bench.receive(T0 + 1_000);
-        assert!(!bench.ui.generating.get_untracked());
-        assert!(bench.ui.model_error.get_untracked().is_some());
-        assert!(
-            bench
-                .ui
-                .pending
-                .get_untracked()
-                .iter()
-                .all(|item| item.local)
-        );
+        assert!(bench.ui.audience_error.get_untracked().is_some());
+        assert_eq!(bench.ui.lines.get_untracked().len(), 1);
     }
 
     #[test]
     fn microphone_button_leads_to_the_missing_model() {
         let mut bench = Bench::new("voice", 9009);
-        bench.send(Msg::StartLive, T0);
+        bench.send(Msg::Start(Mode::Live), T0);
         bench.send(Msg::ToggleVoiceInput, T0);
         assert_eq!(bench.ui.page.get_untracked(), Page::Manage(Place::Voice));
         assert!(bench.ui.settings.get_untracked().voice_input);
@@ -419,19 +561,5 @@ mod tests {
         bench.send(Msg::AskRemoval(Removal::Plan(plan)), T0);
         bench.send(Msg::ConfirmRemoval, T0);
         assert_eq!(bench.ui.config.get_untracked().plans.len(), 1);
-    }
-
-    #[test]
-    fn demo_keeps_talking_until_paused() {
-        let mut bench = Bench::new("demo", 9006);
-        bench.send(Msg::StartDemo, T0);
-        bench.model.tick(T0);
-        bench.model.tick(T0 + 20_000);
-        bench.settle(T0 + 20_000);
-        assert_eq!(bench.ui.turns.get_untracked().len(), 2);
-        bench.send(Msg::SetPaused(true), T0 + 21_000);
-        bench.model.tick(T0 + 60_000);
-        bench.settle(T0 + 60_000);
-        assert_eq!(bench.ui.turns.get_untracked().len(), 2);
     }
 }

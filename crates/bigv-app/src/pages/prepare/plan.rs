@@ -5,11 +5,12 @@ use crate::model::{Msg, Removal};
 use crate::navigation::Place;
 use crate::ui::Ui;
 use crate::widgets::{
-    action, block, col, grid, labeled, line_input, note, page, plate, press, row_of, section,
-    styled, words, wrapping,
+    action, block, col, grid, labeled, line_input, note, page, paragraph, plate, press, row_of,
+    section, styled, words, wrapping,
 };
 use bigv_core::clock::now_ms;
-use bigv_core::config::{LiveAssistConfig, LivePlan, TopicStage};
+use bigv_core::config::{LiveAssistConfig, LivePlan, StreamOutline, TopicStage};
+use bigv_core::engine::{Mode, PracticeBlocker};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
@@ -98,7 +99,7 @@ pub fn view(ui: Ui, id: Option<&str>) -> AnyView {
                 line_input(plan.theme, "例如：解谜游戏通关", set!(theme)).width(fill),
             ),
             labeled(
-                "主播状态（弹幕会照顾到）",
+                "你今天的状态（观众会照顾到）",
                 line_input(plan.host_state, "例如：嗓子不舒服，少笑", set!(host_state)).width(fill),
             ),
         ))),
@@ -140,11 +141,15 @@ pub fn view(ui: Ui, id: Option<&str>) -> AnyView {
             .container(grid(180.0)),
         )),
         col(SpacingStep::Md).children((
-            row_of(SpacingStep::Sm).children((section("聊什么"), note("按直播阶段给主播提词"))),
+            row_of(SpacingStep::Sm).children((
+                section("聊什么"),
+                note("提词板从这里挑备用话题；观众看不到"),
+            )),
             grid(150.0)
                 .bind(|grid| *grid = grid.clone().align(AlignSpec::Start))
                 .children(stages),
         )),
+        outline(ui, id.clone(), plan.outline),
         grid(240.0).children((
             plate().children(block(
                 "希望聊到",
@@ -223,7 +228,7 @@ fn heading(
             return String::new();
         };
         let counts = format!(
-            "{} 个观众组 · {} 张话题卡 · {} 个禁用词",
+            "{} 个观众组 · {} 个话题 · {} 个禁用词",
             plan.audience_group_ids.len(),
             plan.topic_card_ids.len(),
             plan.banned_topics.len()
@@ -243,7 +248,8 @@ fn heading(
         let is_current = is_current.clone();
         move || !idle() && !is_current()
     };
-    let (start, switch, copy, remove) = (id.clone(), id.clone(), id.clone(), id);
+    let (practise, start, switch, copy, remove) =
+        (id.clone(), id.clone(), id.clone(), id.clone(), id);
     (
         title,
         summary,
@@ -260,14 +266,69 @@ fn heading(
                     ui.edit_config(move |config| config.current_plan_id = id);
                 })
                 .visible(can_switch),
-            press(
-                button("用这个方案开播").kind(ButtonKind::Primary),
-                ui,
-                move || Msg::StartWithPlan(start.clone()),
-            )
+            press(action("用它开播"), ui, move || {
+                Msg::StartWithPlan(Mode::Live, start.clone())
+            })
             .visible(idle),
+            press(
+                button("用它练习").kind(ButtonKind::Primary),
+                ui,
+                move || Msg::StartWithPlan(Mode::Practice, practise.clone()),
+            )
+            .visible(move || {
+                let blocked = ui.practice_blocker.get() == Some(PracticeBlocker::NoModel);
+                idle() && !blocked
+            }),
         )),
     )
+}
+
+/// 这份方案的大纲：提词板参考它，观众看不到。
+fn outline(ui: Ui, id: String, outline: StreamOutline) -> impl IntoView {
+    macro_rules! set {
+        ($field:ident) => {{
+            let id = id.clone();
+            move |value| {
+                let id = id.clone();
+                ui.edit_config(move |config| {
+                    edit_plan(config, &id, |plan| plan.outline.$field = value);
+                });
+            }
+        }};
+    }
+    col(SpacingStep::Md).children((
+        row_of(SpacingStep::Sm).children((section("大纲"), note("提词板会参考；可以不写"))),
+        plate().children(grid(240.0).children((
+            labeled(
+                "开场",
+                paragraph(outline.opening, "先说什么", set!(opening)),
+            ),
+            labeled(
+                "主要内容",
+                paragraph(outline.main_content, "中间讲什么", set!(main_content)),
+            ),
+            labeled(
+                "收尾",
+                paragraph(outline.closing, "怎么结束", set!(closing)),
+            ),
+            labeled(
+                "互动点",
+                words(
+                    &outline.interaction_points,
+                    "例如：投票选地图，回车添加",
+                    set!(interaction_points),
+                ),
+            ),
+            labeled(
+                "禁止跑偏（命中即拦截）",
+                words(
+                    &outline.forbidden_detours,
+                    "添加词语，回车确认",
+                    set!(forbidden_detours),
+                ),
+            ),
+        ))),
+    ))
 }
 
 fn stage_column(ui: Ui, plan: String, stage: TopicStage) -> impl IntoView + use<> {
@@ -289,7 +350,7 @@ fn stage_column(ui: Ui, plan: String, stage: TopicStage) -> impl IntoView + use<
         row_of(SpacingStep::Xs).children((
             note(stage.label().to_string()),
             widget(Stack::spacer()),
-            icon_button(icons::PLUS, "新建话题卡")
+            icon_button(icons::PLUS, "新建话题")
                 .compact(true)
                 .on_activate(move || add_topic(ui, plan.clone(), stage)),
         )),

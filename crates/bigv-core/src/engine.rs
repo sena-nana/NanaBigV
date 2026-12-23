@@ -1,168 +1,132 @@
-//! 直播状态机。所有时间由调用方传入；需要联网的生成以 [`GenerationJob`] 交出，
-//! 结果再通过 [`LiveEngine::finish_generation`] 送回。
+//! 一场练习或直播的状态机。
+//!
+//! 时间由调用方提供；需要联网的工作通过 [`LiveEngine::take_jobs`] 交出去，结果由
+//! [`LiveEngine::finish`] 收回，因此全部可以单测。
 
-use crate::clock::{date_time_label, duration_label};
-use crate::config::{
-    GenerationRecord, LiveAssistConfig, MAX_GENERATION_RECORDS, OutputMode, RecordStatus,
-    TopicCard, TopicStage,
-};
-use crate::context::{ContextEventInput, ContextSourceKind, ContextWindowState};
-use crate::local;
+use crate::analysis::{self, MAX_PRACTICES, Practice};
+use crate::audience::{self, Member, RoundInput};
+use crate::clock::{date_time_label, duration_label, session_label};
+use crate::config::LiveAssistConfig;
 use crate::memory::{MemoryLayer, MemoryStability, MemoryStoreSnapshot, MemoryWrite};
-use crate::planner::{
-    Intent, InteractionKind, Plan, PlanInput, Planner, Reaction, Rescue, Rhythm, Trigger,
-    infer_rhythm, topic_stage,
-};
-use crate::prompt::{self, Generated, PromptInput};
-use crate::rng::Rng;
+use crate::prompter::{self, Prompter, Scene};
 use crate::safety;
-use crate::timeline::{Timeline, Turn, TurnKind};
-use std::collections::{HashMap, VecDeque};
+use crate::transcript::{InteractionKind, Line, Reaction, Source, Transcript};
+use std::collections::HashMap;
+use std::time::Duration;
 
-const MAX_PENDING: usize = 8;
-const MAX_SCREEN: usize = 80;
-const MAX_SUGGESTIONS: usize = 5;
-/// 候选放太久就接不上话了。
-const PENDING_TTL_MS: u64 = 120_000;
-const ROUND_GAP_MS: u64 = 4_000;
-const DELIVERY_GAP_MS: u64 = 2_500;
-/// 有主播语音时，Echo-Live 只补充上下文，不单独触发。
-const VOICE_PRIORITY_MS: u64 = 60_000;
-const GENERATION_TIMEOUT_MS: u64 = 40_000;
-const RATE_WINDOW_MS: u64 = 60_000;
-/// 熟客在一场里上屏达到这个条数，才整理成画像候选。
-const PROFILE_OBSERVATIONS: usize = 3;
-/// 画像候选里引用几句原话，每句最多多少字。
-const PROFILE_QUOTES: usize = 3;
-const PROFILE_QUOTE_CHARS: usize = 40;
-/// 记住本场多少条被人工忽略的内容，避免再次生成。
-const MAX_DISMISSED: usize = 30;
+/// 两轮观众反应之间至少隔这么久；期间主播说的话攒到下一轮。
+const ROUND_GAP_MS: u64 = 8_000;
+const MAX_ROUND_GAP_MS: u64 = 60_000;
+/// 两条弹幕之间至少隔这么久，读得过来。
+const DELIVERY_GAP_MS: u64 = 1_200;
+const MINUTE_MS: u64 = 60_000;
+/// 新弹幕与最近多少条比较是否重复。
+const RECENT_REACTIONS: usize = 20;
+/// 直播的文字稿只供提词参考，不落盘。
+const LIVE_LINES: usize = 400;
+/// 断句要等主播停顿这么久才成立，记录说完的时间时扣掉。
+const SENTENCE_PAUSE_MS: u64 = 700;
+const ROUND_TIMEOUT: Duration = Duration::from_secs(40);
+const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(180);
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Candidate {
-    pub id: u64,
-    pub kind: InteractionKind,
-    pub audience_id: String,
-    pub audience_name: String,
-    pub group_name: String,
-    pub reaction: Reaction,
-    pub style: String,
-    pub remembered: bool,
-    pub content: String,
-    pub amount: Option<String>,
-    pub trigger: String,
-    /// 所属话轮，见 [`crate::timeline`]。
-    pub turn: u64,
-    /// 正在回应的那句话；冷场和手动救场为空。
-    pub quote: String,
-    pub tags: Vec<String>,
-    pub similarity: u8,
-    pub created_at: u64,
-    /// 由本地模板生成，而不是模型。
-    pub local: bool,
+/// 只借用提词需要的字段，这样 `self.prompter` 仍可以修改。
+macro_rules! scene {
+    ($engine:expr, $now:expr) => {
+        Scene {
+            elapsed_ms: $engine.elapsed_ms($now),
+            silence_ms: $engine.silence_ms($now),
+            config: &$engine.config,
+            host: &$engine.memory.host_profile,
+            transcript: &$engine.transcript,
+            speaking: $engine.speaking,
+        }
+    };
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScreenItem {
-    pub id: u64,
-    pub turn: u64,
-    pub kind: InteractionKind,
-    pub audience_name: String,
-    pub content: String,
-    pub amount: Option<String>,
-    pub shown_at: u64,
-    /// 可以“记为熟客”时的风格描述；已是熟客或演练时为 `None`。
-    pub memorable: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GenerationJob {
-    pub id: u64,
-    pub prompt: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Agent 观众。
+    Practice,
+    /// 真实观众。
+    Live,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Session {
+    pub mode: Mode,
     pub started_at: u64,
-    pub demo: bool,
     pub paused: bool,
 }
 
-/// 主播提词。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Prompter {
-    pub stage: TopicStage,
-    pub title: String,
-    pub talking_point: String,
-    pub avoid: Vec<String>,
-    /// 除当前以外还能换几张。
-    pub others: usize,
+/// 一次模型请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub id: u64,
+    pub system: &'static str,
+    pub prompt: String,
+    pub timeout: Duration,
 }
 
-/// 哪些数据变了、需要由调用方落盘。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// 有哪些内容需要落盘。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Unsaved {
     pub config: bool,
-    pub records: bool,
+    pub practices: bool,
     pub memory: bool,
 }
 
-#[derive(Default)]
-struct Tally {
-    voice: usize,
-    delivered: usize,
-    rewritten: usize,
-    ignored: usize,
-    blocked: usize,
-    topics: Vec<String>,
-    /// 熟客 id → 本场上屏的话，新的在后。
-    regulars: HashMap<String, Vec<String>>,
+/// 某次练习的分析进展。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalysisState {
+    Running,
+    Failed(String),
 }
 
 struct Round {
-    id: u64,
-    started_at: u64,
-    trigger: Trigger,
-    /// 正在回应的话轮；救场为 `None`，产出内容时再开新的话轮。
-    turn: Option<u64>,
-    quote: String,
-    topic_id: Option<String>,
-    intents: Vec<Intent>,
+    job: u64,
+    /// 这一轮听到哪一行。
+    heard: u64,
+    limit: usize,
+}
+
+struct Analysing {
+    job: u64,
+    truncated: bool,
 }
 
 pub struct LiveEngine {
     config: LiveAssistConfig,
     memory: MemoryStoreSnapshot,
-    records: Vec<GenerationRecord>,
-    /// 模型配置齐全；否则直接用本地模板。
+    practices: Vec<Practice>,
     model_ready: bool,
+    prompter_in_practice: bool,
 
     session: Option<Session>,
-    context: ContextWindowState,
-    timeline: Timeline,
-    planner: Planner,
-    tally: Tally,
-    pending: Vec<Candidate>,
-    outbox: VecDeque<Candidate>,
-    suggestions: VecDeque<Candidate>,
-    screen: Vec<ScreenItem>,
-    /// 本场被人工忽略的内容，新的在前。
-    dismissed: VecDeque<String>,
+    paused_at: u64,
+    paused_total: u64,
+    transcript: Transcript,
+    speaking: bool,
+    /// 当前这句话从什么时候开始说。
+    speech_started: Option<u64>,
+    quiet_since: u64,
 
+    cast: Vec<Member>,
     round: Option<Round>,
-    queued_trigger: Option<Trigger>,
-    last_round_at: u64,
-    last_input_at: u64,
-    last_voice_at: Option<u64>,
-    last_silence_at: u64,
-    last_delivery_at: u64,
-    produced_at: VecDeque<u64>,
-    topic_id: Option<String>,
-    topic_streak: u8,
+    round_at: Option<u64>,
+    round_failures: u32,
+    heard: u64,
+    /// (出现时间, 反应)
+    queue: Vec<(u64, Reaction)>,
+    delivered: Vec<u64>,
+    interest: Vec<(u64, u8)>,
+    audience_error: Option<String>,
 
-    model_error: Option<String>,
-    rate_limited: bool,
-    next_id: u64,
+    prompter: Prompter,
+    analysing: HashMap<u64, Analysing>,
+    analysis_errors: HashMap<u64, String>,
+
+    jobs: Vec<Job>,
+    last_job: u64,
     unsaved: Unsaved,
 }
 
@@ -170,46 +134,37 @@ impl LiveEngine {
     pub fn new(
         config: LiveAssistConfig,
         memory: MemoryStoreSnapshot,
-        mut records: Vec<GenerationRecord>,
+        practices: Vec<Practice>,
         model_ready: bool,
         now: u64,
     ) -> Self {
-        // 队列不落盘：上次退出时还没处理的，现在已经没有对应候选。
-        for record in &mut records {
-            if record.status == RecordStatus::Pending {
-                record.status = RecordStatus::Ignored;
-                record.note = "应用关闭时未处理".into();
-            }
-        }
         Self {
             config,
             memory,
-            records,
+            practices,
             model_ready,
+            prompter_in_practice: false,
             session: None,
-            context: ContextWindowState::default(),
-            timeline: Timeline::default(),
-            planner: Planner::default(),
-            tally: Tally::default(),
-            pending: Vec::new(),
-            outbox: VecDeque::new(),
-            suggestions: VecDeque::new(),
-            screen: Vec::new(),
-            dismissed: VecDeque::new(),
+            paused_at: 0,
+            paused_total: 0,
+            transcript: Transcript::default(),
+            speaking: false,
+            speech_started: None,
+            quiet_since: now,
+            cast: vec![],
             round: None,
-            queued_trigger: None,
-            last_round_at: 0,
-            last_input_at: now,
-            last_voice_at: None,
-            last_silence_at: now,
-            last_delivery_at: 0,
-            produced_at: VecDeque::new(),
-            topic_id: None,
-            topic_streak: 0,
-            model_error: None,
-            rate_limited: false,
-            // 记录 id 跨次启动保持唯一。
-            next_id: now,
+            round_at: None,
+            round_failures: 0,
+            heard: 0,
+            queue: vec![],
+            delivered: vec![],
+            interest: vec![],
+            audience_error: None,
+            prompter: Prompter::default(),
+            analysing: HashMap::new(),
+            analysis_errors: HashMap::new(),
+            jobs: vec![],
+            last_job: 0,
             unsaved: Unsaved::default(),
         }
     }
@@ -224,1295 +179,927 @@ impl LiveEngine {
         &self.memory
     }
 
-    pub fn records(&self) -> &[GenerationRecord] {
-        &self.records
+    /// 新的在前。
+    pub fn practices(&self) -> &[Practice] {
+        &self.practices
     }
 
     pub fn session(&self) -> Option<Session> {
         self.session
     }
 
-    /// 本场话轮，新的在后。结束后保留到下次开播。
-    pub fn turns(&self) -> &[Turn] {
-        self.timeline.turns()
+    pub fn lines(&self) -> &[Line] {
+        self.transcript.lines()
     }
 
-    pub fn pending(&self) -> &[Candidate] {
-        &self.pending
+    pub fn prompter(&self) -> &Prompter {
+        &self.prompter
     }
 
-    /// 仅提词模式下，给主播看的“弹幕可能会这样问”。新的在前。
-    pub fn suggestions(&self) -> impl Iterator<Item = &Candidate> {
-        self.suggestions.iter()
+    /// 提词板现在是否在用。
+    pub fn prompting(&self) -> bool {
+        self.session.is_some_and(|session| match session.mode {
+            Mode::Live => true,
+            Mode::Practice => self.prompter_in_practice,
+        })
     }
 
-    /// 新的在后。
-    pub fn screen(&self) -> &[ScreenItem] {
-        &self.screen
+    pub fn audience_error(&self) -> Option<&str> {
+        self.audience_error.as_deref()
     }
 
-    pub fn generating(&self) -> bool {
-        self.round.is_some()
+    pub fn analysis_state(&self, practice: u64) -> Option<AnalysisState> {
+        if self.analysing.contains_key(&practice) {
+            return Some(AnalysisState::Running);
+        }
+        let error = self.analysis_errors.get(&practice)?;
+        Some(AnalysisState::Failed(error.clone()))
     }
 
-    pub fn model_ready(&self) -> bool {
-        self.model_ready
-    }
-
-    pub fn model_error(&self) -> Option<&str> {
-        self.model_error.as_deref()
-    }
-
-    /// 最近一次触发因为每分钟上限而跳过。
-    pub fn rate_limited(&self) -> bool {
-        self.rate_limited
-    }
-
-    /// 本场拦截条数。
-    pub fn blocked_count(&self) -> usize {
-        self.tally.blocked
+    /// 已经播了多久，不含暂停。
+    pub fn elapsed_ms(&self, now: u64) -> u64 {
+        self.session.map_or(0, |session| {
+            let now = if session.paused { self.paused_at } else { now };
+            now.saturating_sub(session.started_at + self.paused_total)
+        })
     }
 
     pub fn silence_ms(&self, now: u64) -> u64 {
-        now.saturating_sub(self.last_input_at)
+        match self.session {
+            Some(session) if !session.paused && !self.speaking => {
+                now.saturating_sub(self.quiet_since)
+            }
+            _ => 0,
+        }
     }
 
-    pub fn prompter(&self, now: u64) -> Option<Prompter> {
-        let topic = self.current_topic().or_else(|| {
-            let stage = self.stage(now);
-            self.config
-                .active_topics()
-                .find(|topic| topic.stage == stage)
-                .or_else(|| self.config.active_topics().next())
-        })?;
-        Some(Prompter {
-            stage: topic.stage,
-            title: topic.title.clone(),
-            talking_point: topic.host_talking_point.clone(),
-            avoid: topic.unsuitable_content.clone(),
-            others: self.config.active_topics().count() - 1,
-        })
+    /// 现在为什么不能练习；`None` 表示可以。
+    pub fn practice_blocker(&self) -> Option<PracticeBlocker> {
+        if !self.model_ready {
+            return Some(PracticeBlocker::NoModel);
+        }
+        let nobody = self.memory.audience_profiles.is_empty()
+            && self.config.active_groups().next().is_none();
+        nobody.then_some(PracticeBlocker::NoAudience)
     }
 
     pub fn take_unsaved(&mut self) -> Unsaved {
         std::mem::take(&mut self.unsaved)
     }
 
-    // ---- 配置与记忆 ----
+    pub fn take_jobs(&mut self) -> Vec<Job> {
+        std::mem::take(&mut self.jobs)
+    }
 
-    pub fn update_config(&mut self, edit: impl FnOnce(&mut LiveAssistConfig)) {
-        let mut next = self.config.clone();
-        edit(&mut next);
-        next.normalize();
-        if next == self.config {
-            return;
-        }
-        self.config = next;
+    // ---- 设置 ----
+
+    pub fn update_config(&mut self, edit: impl FnOnce(&mut LiveAssistConfig), now: u64) {
+        edit(&mut self.config);
+        self.config.normalize();
         self.unsaved.config = true;
-        // 切到别的输出方式后，未投递的内容重新按新方式处理。
-        if self.config.safety.output_mode != OutputMode::AutoAssist {
-            self.pending.extend(self.outbox.drain(..));
-        }
-        if self.config.safety.output_mode == OutputMode::PromptOnly {
-            for candidate in std::mem::take(&mut self.pending) {
-                self.set_status(candidate.id, RecordStatus::Ignored, "切换为仅提词");
-            }
-        }
+        self.refresh_library(now);
     }
 
     pub fn update_memory(&mut self, edit: impl FnOnce(&mut MemoryStoreSnapshot)) {
-        let before = self.memory.clone();
         edit(&mut self.memory);
-        self.unsaved.memory |= self.memory != before;
+        self.unsaved.memory = true;
     }
 
     pub fn set_model_ready(&mut self, ready: bool) {
         self.model_ready = ready;
-        self.model_error = None;
     }
 
-    pub fn clear_records(&mut self) {
-        // 仍在待审的候选要保留记录，否则处理结果无处可写。
-        self.records
-            .retain(|record| record.status == RecordStatus::Pending);
-        self.unsaved.records = true;
+    pub fn set_prompter_in_practice(&mut self, on: bool, now: u64) {
+        if self.prompter_in_practice != on {
+            self.prompter_in_practice = on;
+            self.prompter.cancel();
+            self.refresh_library(now);
+        }
     }
 
     // ---- 场次 ----
 
-    pub fn start(&mut self, demo: bool, now: u64) {
-        if self.session.is_some() {
+    /// 已经在进行时不重复开始；不满足条件的练习也不会开始。
+    pub fn start(&mut self, mode: Mode, now: u64) {
+        if self.session.is_some() || (mode == Mode::Practice && self.practice_blocker().is_some()) {
             return;
         }
         self.session = Some(Session {
+            mode,
             started_at: now,
-            demo,
             paused: false,
         });
-        self.context.clear();
-        self.timeline = Timeline::default();
-        self.planner = Planner::default();
-        self.tally = Tally::default();
-        self.screen.clear();
-        self.suggestions.clear();
-        self.dismissed.clear();
-        self.produced_at.clear();
-        self.topic_id = None;
-        self.topic_streak = 0;
-        self.last_round_at = 0;
-        self.last_voice_at = None;
-        self.last_input_at = now;
-        self.last_silence_at = now;
-        self.rate_limited = false;
-    }
-
-    /// 结束直播：放弃未处理的候选，并把本场汇总写入场次摘要。
-    pub fn end(&mut self, now: u64) {
-        let Some(session) = self.session.take() else {
-            return;
+        self.paused_total = 0;
+        self.transcript = match mode {
+            Mode::Practice => Transcript::default(),
+            Mode::Live => Transcript::with_limit(LIVE_LINES),
+        };
+        self.cast = match mode {
+            Mode::Practice => audience::cast(&self.config, &self.memory, now),
+            Mode::Live => vec![],
         };
         self.round = None;
-        self.queued_trigger = None;
-        self.pending.extend(self.outbox.drain(..));
-        for candidate in std::mem::take(&mut self.pending) {
-            self.set_status(candidate.id, RecordStatus::Ignored, "直播结束时未处理");
-        }
-        let tally = std::mem::take(&mut self.tally);
-        if session.demo || tally.voice + tally.delivered == 0 {
+        self.round_at = None;
+        self.round_failures = 0;
+        self.heard = 0;
+        self.queue.clear();
+        self.delivered.clear();
+        self.interest.clear();
+        self.audience_error = None;
+        self.speaking = false;
+        self.speech_started = None;
+        self.quiet_since = now;
+        self.prompter = Prompter::default();
+        self.refresh_library(now);
+    }
+
+    /// 暂停后不听、不反应、不提词；进行中的请求作废。
+    pub fn set_paused(&mut self, paused: bool, now: u64) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.paused == paused {
             return;
         }
-
-        let label = date_time_label(now);
-        let mut summary = format!(
-            "时长 {}，主播语音 {} 段；上屏 {} 条（改写 {}），忽略 {}，拦截 {}。",
-            duration_label(now.saturating_sub(session.started_at)),
-            tally.voice,
-            tally.delivered,
-            tally.rewritten,
-            tally.ignored,
-            tally.blocked,
-        );
-        if !tally.topics.is_empty() {
-            summary.push_str(&format!("聊到：{}。", tally.topics.join("、")));
+        session.paused = paused;
+        if paused {
+            self.paused_at = now;
+            self.round = None;
+            self.queue.clear();
+            self.prompter.cancel();
+        } else {
+            self.paused_total += now.saturating_sub(self.paused_at);
         }
+        self.speaking = false;
+        self.speech_started = None;
+        self.quiet_since = now;
+    }
+
+    /// 结束本场。练习返回新的练习记录 id；一句话都没说时不留记录。
+    pub fn end(&mut self, now: u64) -> Option<u64> {
+        let duration_ms = self.elapsed_ms(now);
+        let session = self.session.take()?;
+        self.round = None;
+        self.queue.clear();
+        self.prompter.cancel();
+        let spoke = self.lines().iter().any(|line| line.source.is_host());
+        match session.mode {
+            Mode::Live => {
+                self.write_recap(duration_ms, now);
+                None
+            }
+            Mode::Practice if spoke => {
+                let lines = std::mem::take(&mut self.transcript).into_lines();
+                self.practices.insert(
+                    0,
+                    Practice {
+                        id: session.started_at,
+                        title: self.config.current_plan().title.clone(),
+                        duration_ms,
+                        lines,
+                        interest: std::mem::take(&mut self.interest),
+                        analysis: None,
+                    },
+                );
+                self.practices.truncate(MAX_PRACTICES);
+                self.unsaved.practices = true;
+                self.analyse(session.started_at);
+                Some(session.started_at)
+            }
+            Mode::Practice => None,
+        }
+    }
+
+    fn write_recap(&mut self, duration_ms: u64, now: u64) {
+        let plan = self.config.current_plan();
+        let covered: Vec<_> = self
+            .config
+            .active_topics()
+            .filter(|topic| self.prompter.covered.contains(&topic.id))
+            .map(|topic| topic.title.as_str())
+            .collect();
+        let summary = format!(
+            "播了 {}{}",
+            duration_label(duration_ms),
+            if covered.is_empty() {
+                "。".into()
+            } else {
+                format!("，聊过：{}。", covered.join("、"))
+            }
+        );
+        let title = plan.title.clone();
         self.memory.write(
             MemoryWrite {
                 layer: MemoryLayer::SessionRecap,
                 summary,
-                evidence: vec!["本场互动记录".into()],
+                evidence: vec![],
                 confidence: 1.0,
                 stability: MemoryStability::SingleObservation,
                 pollution_risks: vec![],
                 audience_id: None,
-                title: Some(self.config.current_plan().title.clone()),
+                title: Some(title),
             },
-            &label,
+            &date_time_label(now),
         );
-        let mut regulars: Vec<_> = tally
-            .regulars
-            .into_iter()
-            .filter(|(_, lines)| lines.len() >= PROFILE_OBSERVATIONS)
-            .collect();
-        regulars.sort();
-        for (audience_id, lines) in regulars {
-            let quotes: String = lines[lines.len() - PROFILE_QUOTES..]
-                .iter()
-                .map(|line| {
-                    let line: String = line.chars().take(PROFILE_QUOTE_CHARS).collect();
-                    format!("「{line}」")
-                })
-                .collect();
-            self.memory.write(
-                MemoryWrite {
-                    layer: MemoryLayer::AudienceProfile,
-                    summary: format!("之前说过{quotes}"),
-                    evidence: vec![format!("{label} 场次上屏 {} 条", lines.len())],
-                    confidence: 0.6,
-                    stability: MemoryStability::Repeated,
-                    pollution_risks: vec!["单场归纳".into()],
-                    audience_id: Some(audience_id),
-                    title: None,
-                },
-                &label,
-            );
-        }
         self.unsaved.memory = true;
-    }
-
-    /// 暂停后不再生成和自动上屏；已有候选仍可处理。
-    pub fn set_paused(&mut self, paused: bool, now: u64) {
-        if let Some(session) = &mut self.session {
-            session.paused = paused;
-            self.round = None;
-            self.queued_trigger = None;
-            self.last_input_at = now;
-            self.last_silence_at = now;
-        }
     }
 
     // ---- 输入 ----
 
-    /// 主播语音文本。未开播时会先开播。
-    pub fn submit_voice(&mut self, text: &str, now: u64) -> Option<GenerationJob> {
-        if text.trim().is_empty() {
-            return None;
+    /// 麦克风听到主播开口或停下。
+    pub fn set_speaking(&mut self, speaking: bool, now: u64) {
+        if !self.running() || self.speaking == speaking {
+            return;
         }
-        self.start(false, now);
-        self.accept_input(ContextSourceKind::Voice, text, now);
-        self.last_voice_at = Some(now);
-        self.tally.voice += 1;
-        self.request_round(Trigger::Voice, now)
+        self.speaking = speaking;
+        if speaking {
+            self.speech_started = Some(now);
+        }
+        self.quiet_since = now;
     }
 
-    /// Echo-Live 文本：增强上下文；主播一分钟内没说话时才单独触发。
-    pub fn submit_echo_live(&mut self, text: &str, now: u64) -> Option<GenerationJob> {
-        if self.session.is_none() || text.trim().is_empty() {
-            return None;
+    pub fn submit_host(&mut self, source: Source, text: &str, now: u64) {
+        if text.trim().is_empty() || !self.running() {
+            return;
         }
-        self.accept_input(ContextSourceKind::EchoLive, text, now);
-        let voice_active = self
-            .last_voice_at
-            .is_some_and(|last| now.saturating_sub(last) < VOICE_PRIORITY_MS);
-        if voice_active {
-            None
-        } else {
-            self.request_round(Trigger::EchoLive, now)
-        }
-    }
-
-    fn accept_input(&mut self, source: ContextSourceKind, text: &str, now: u64) {
-        self.context.submit(
-            ContextEventInput {
-                source,
-                content: text.to_string(),
-            },
-            now,
-        );
-        let kind = match source {
-            ContextSourceKind::EchoLive => TurnKind::EchoLive,
-            ContextSourceKind::Voice | ContextSourceKind::Vision => TurnKind::Voice,
+        let elapsed = self.elapsed_ms(now);
+        // 只有麦克风知道这句话从什么时候说起。
+        let (at, until) = match self.speech_started.take() {
+            Some(started) if source == Source::Voice => (
+                elapsed.saturating_sub(now.saturating_sub(started)),
+                elapsed.saturating_sub(if self.speaking { 0 } else { SENTENCE_PAUSE_MS }),
+            ),
+            _ => (elapsed, elapsed),
         };
-        self.timeline.open(kind, text.trim().to_string(), now);
-        self.last_input_at = now;
+        if self.speaking {
+            self.speech_started = Some(now);
+        }
+        self.transcript.host(source, text, at, until);
+        self.quiet_since = now;
+        self.advance(now);
     }
 
-    /// 手动救场：不受每分钟上限约束。
-    pub fn rescue(&mut self, rescue: Rescue, now: u64) -> Option<GenerationJob> {
-        self.request_round(Trigger::Rescue(rescue), now)
-    }
-
-    /// 定期调用：过期候选、冷场检测、自动投递节奏、请求超时。
-    pub fn tick(&mut self, now: u64) -> Option<GenerationJob> {
-        let session = self.session?;
-        let (expired, kept) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition::<Vec<_>, _>(|item| now.saturating_sub(item.created_at) > PENDING_TTL_MS);
-        self.pending = kept;
-        for candidate in expired {
-            self.set_status(candidate.id, RecordStatus::Ignored, "超过 2 分钟未处理");
-        }
-        if session.paused {
-            return None;
-        }
-
-        if now.saturating_sub(self.last_delivery_at) >= DELIVERY_GAP_MS
-            && let Some(candidate) = self.outbox.pop_front()
+    /// 真实直播间里的一条反应。练习时不接收。
+    pub fn submit_reaction(&mut self, reaction: Reaction, now: u64) {
+        if self
+            .session
+            .is_some_and(|session| session.mode == Mode::Live)
         {
-            self.deliver(candidate, RecordStatus::Adopted, "自动上屏", now);
+            let at = self.elapsed_ms(now);
+            self.transcript.audience(reaction, at);
+            self.advance(now);
         }
-
-        if let Some(round) = &self.round {
-            if now.saturating_sub(round.started_at) > GENERATION_TIMEOUT_MS {
-                let id = round.id;
-                return self.finish_generation(id, Err("请求超时".into()), now);
-            }
-            return None;
-        }
-        if let Some(trigger) = self.queued_trigger.take() {
-            return self.request_round(trigger, now);
-        }
-
-        let wait = u64::from(self.config.safety.silence_trigger_seconds) * 1_000;
-        let quiet = self.silence_ms(now);
-        if wait > 0
-            && quiet >= wait
-            && now.saturating_sub(self.last_silence_at) >= wait
-            && self.pending.len() < 3
-        {
-            self.last_silence_at = now;
-            return self.request_round(
-                Trigger::Silence {
-                    seconds: quiet / 1_000,
-                },
-                now,
-            );
-        }
-        None
     }
 
-    // ---- 生成 ----
+    pub fn tick(&mut self, now: u64) {
+        self.advance(now);
+    }
 
-    fn request_round(&mut self, trigger: Trigger, now: u64) -> Option<GenerationJob> {
-        let session = self.session?;
-        if session.paused {
-            return None;
-        }
-        let manual = matches!(trigger, Trigger::Rescue(_));
-        let too_soon = !manual && now.saturating_sub(self.last_round_at) < ROUND_GAP_MS;
-        if self.round.is_some() || too_soon {
-            // 手动救场不会被随后的自动触发顶掉。
-            if manual || !matches!(self.queued_trigger, Some(Trigger::Rescue(_))) {
-                self.queued_trigger = Some(trigger);
-            }
-            return None;
-        }
+    fn running(&self) -> bool {
+        self.session.is_some_and(|session| !session.paused)
+    }
 
-        let limit = if manual { 1 } else { self.remaining_quota(now) };
-        self.rate_limited = limit == 0;
-        if limit == 0 {
-            return None;
-        }
-
-        let events = self.context.snapshot(now);
-        let latest = events
-            .first()
-            .map(|event| event.summary.clone())
-            .unwrap_or_default();
-        let rhythm = match trigger {
-            Trigger::Silence { .. } => Rhythm::Cold,
-            _ => infer_rhythm(&latest, events.len()),
+    fn advance(&mut self, now: u64) {
+        let Some(session) = self.session.filter(|session| !session.paused) else {
+            return;
         };
-        self.choose_topic(topic_stage(rhythm, now.saturating_sub(session.started_at)));
-        let topic = self.current_topic().cloned();
-        let Plan { intents, .. } = self.planner.plan(&PlanInput {
+        if session.mode == Mode::Practice {
+            self.deliver(now);
+            self.react(now);
+        }
+        if self.prompting() {
+            self.prompt(now);
+        }
+    }
+
+    // ---- Agent 观众 ----
+
+    fn deliver(&mut self, now: u64) {
+        self.delivered
+            .retain(|at| now.saturating_sub(*at) < MINUTE_MS);
+        let rested = self
+            .delivered
+            .last()
+            .is_none_or(|at| now.saturating_sub(*at) >= DELIVERY_GAP_MS);
+        let next = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, (due, _))| *due <= now)
+            .min_by_key(|(_, (due, _))| *due)
+            .map(|(index, _)| index);
+        if let Some(index) = next.filter(|_| rested) {
+            let (_, reaction) = self.queue.remove(index);
+            let at = self.elapsed_ms(now);
+            self.transcript.audience(reaction, at);
+            self.delivered.push(now);
+        }
+    }
+
+    /// 有新内容，或主播安静得够久时，问一次观众想不想说话。
+    fn react(&mut self, now: u64) {
+        if self.round.is_some() || !self.model_ready || self.cast.is_empty() {
+            return;
+        }
+        let since = self.round_at.map(|at| now.saturating_sub(at));
+        let gap = (ROUND_GAP_MS << self.round_failures.min(3)).min(MAX_ROUND_GAP_MS);
+        if since.is_some_and(|since| since < gap) {
+            return;
+        }
+        let fresh = self
+            .transcript
+            .after(self.heard)
+            .any(|line| line.source.is_host());
+        let patience = u64::from(self.config.safety.silence_trigger_seconds) * 1_000;
+        let silence = self.silence_ms(now);
+        let bored =
+            patience > 0 && silence >= patience && since.is_none_or(|since| since >= patience);
+        let limit = usize::from(self.config.safety.max_generated_per_minute)
+            .saturating_sub(self.delivered.len() + self.queue.len())
+            .min(audience::MAX_PER_ROUND);
+        if !(fresh || bored) || limit == 0 {
+            return;
+        }
+        let prompt = audience::prompt(&RoundInput {
             config: &self.config,
             memory: &self.memory,
-            trigger,
-            latest: &latest,
-            recent_events: events.len(),
-            topic: topic.as_ref(),
+            cast: &self.cast,
+            transcript: &self.transcript,
+            heard: self.heard,
+            silence_seconds: silence / 1_000,
             limit,
-            now,
         });
-        if intents.is_empty() {
-            return None;
-        }
-
-        self.last_round_at = now;
-        let id = self.allocate_id();
-        let job = self.model_ready.then(|| GenerationJob {
-            id,
-            prompt: prompt::build(&PromptInput {
-                config: &self.config,
-                memory: &self.memory,
-                events: &events,
-                intents: &intents,
-                topic: topic.as_ref(),
-                recent: self.recent_output().collect(),
-                dismissed: self.dismissed.iter().map(String::as_str).collect(),
-                trigger: trigger.label(),
-            }),
+        let job = self.request(audience::SYSTEM, prompt, ROUND_TIMEOUT);
+        self.round_at = Some(now);
+        self.round = Some(Round {
+            job,
+            heard: self.transcript.last_id(),
+            limit,
         });
-        let (turn, quote) = match trigger {
-            Trigger::Voice | Trigger::EchoLive => (self.timeline.last_input(), latest),
-            Trigger::Silence { .. } | Trigger::Rescue(_) => (None, String::new()),
-        };
-        let round = Round {
-            id,
-            started_at: now,
-            trigger,
-            turn,
-            quote,
-            topic_id: topic.map(|topic| topic.id),
-            intents,
-        };
-        if job.is_some() {
-            self.round = Some(round);
-        } else {
-            let items = self.local_items(&round);
-            self.accept_items(&round, items, true, now);
-        }
-        job
     }
 
-    /// 送回模型结果。失败时退回本地模板；已作废的请求直接忽略。
-    pub fn finish_generation(
-        &mut self,
-        id: u64,
-        result: Result<String, String>,
-        now: u64,
-    ) -> Option<GenerationJob> {
-        let round = self.round.take_if(|round| round.id == id)?;
-        match result.and_then(|raw| prompt::parse(&raw, &round.intents)) {
-            Ok(items) => {
-                self.model_error = None;
-                self.accept_items(&round, items, false, now);
-            }
+    fn finish_round(&mut self, round: Round, result: Result<String, String>, now: u64) {
+        let channels = self.config.safety.channels;
+        let messages = match result
+            .and_then(|raw| audience::apply(&raw, &mut self.cast, channels, round.limit))
+        {
+            Ok(messages) => messages,
             Err(error) => {
-                self.model_error = Some(error);
-                let items = self.local_items(&round);
-                self.accept_items(&round, items, true, now);
+                // 没听到的内容留到下一轮，失败越多等得越久。
+                self.audience_error = Some(error);
+                self.round_failures += 1;
+                return;
             }
-        }
-        self.queued_trigger
-            .take()
-            .and_then(|trigger| self.request_round(trigger, now))
-    }
-
-    fn local_items(&self, round: &Round) -> Vec<Generated> {
-        let topic = round
-            .topic_id
-            .as_ref()
-            .and_then(|id| self.config.topic_cards.iter().find(|topic| &topic.id == id));
-        let mut used: Vec<String> = self.settled_output().map(String::from).collect();
-        round
-            .intents
-            .iter()
-            .map(|intent| {
-                let mut rng = Rng::new(&format!("{}:{}", round.id, intent.audience_id));
-                // 模板有限，优先换一句没用过的。
-                let content = (0..12)
-                    .map(|_| local::content(intent, topic, &mut rng))
-                    .find(|line| !used.contains(line))
-                    .unwrap_or_else(|| local::content(intent, None, &mut rng));
-                used.push(content.clone());
-                Generated {
-                    amount: local::amount(intent),
-                    content,
-                    intent: intent.clone(),
-                }
-            })
-            .collect()
-    }
-
-    fn accept_items(&mut self, round: &Round, items: Vec<Generated>, local: bool, now: u64) {
-        if items.is_empty() {
-            return;
-        }
-        let turn = round.turn.unwrap_or_else(|| {
-            self.timeline
-                .open(TurnKind::Rescue, round.trigger.label(), now)
-        });
-        for Generated {
-            intent,
-            content,
-            amount,
-        } in items
-        {
-            let review = safety::review(
-                &content,
-                intent.kind,
-                &self.config,
-                &self.memory.host_profile,
-                self.settled_output(),
-            );
-            let candidate = Candidate {
-                id: self.allocate_id(),
-                kind: intent.kind,
-                audience_id: intent.audience_id,
-                audience_name: intent.audience_name,
-                group_name: intent.group_name,
-                reaction: intent.reaction,
-                style: intent.style.first().cloned().unwrap_or_default(),
-                remembered: intent.remembered,
-                content,
-                amount,
-                trigger: round.trigger.label(),
-                turn,
-                quote: round.quote.clone(),
-                tags: review.tags,
-                similarity: review.similarity,
-                created_at: now,
-                local,
-            };
-            let mode = self.config.safety.output_mode;
-            let (status, note) = match (&review.blocked, mode) {
-                (Some(reason), _) => (RecordStatus::Blocked, reason.clone()),
-                (None, OutputMode::PromptOnly) => (RecordStatus::Prompted, String::new()),
-                (None, _) => (RecordStatus::Pending, String::new()),
-            };
-            self.record(&candidate, status, note, now);
-            if status == RecordStatus::Blocked {
-                self.tally.blocked += 1;
-                continue;
-            }
-
-            self.produced_at.push_back(now);
-            self.track_topic(round, intent.on_topic);
-            match mode {
-                OutputMode::PromptOnly => {
-                    self.suggestions.push_front(candidate);
-                    self.suggestions.truncate(MAX_SUGGESTIONS);
-                }
-                OutputMode::AutoAssist if candidate.tags.is_empty() => {
-                    self.outbox.push_back(candidate);
-                }
-                _ => self.pending.push(candidate),
-            }
-        }
-        while self.pending.len() > MAX_PENDING {
-            let dropped = self.pending.remove(0);
-            self.set_status(
-                dropped.id,
-                RecordStatus::Ignored,
-                "候选过多，自动移除最早的一条",
-            );
-        }
-    }
-
-    fn remaining_quota(&mut self, now: u64) -> usize {
-        while self
-            .produced_at
-            .front()
-            .is_some_and(|at| now.saturating_sub(*at) >= RATE_WINDOW_MS)
-        {
-            self.produced_at.pop_front();
-        }
-        usize::from(self.config.safety.max_generated_per_minute)
-            .saturating_sub(self.produced_at.len())
-    }
-
-    /// 最近上屏、待审和提词里的文字，新的在前。
-    fn recent_output(&self) -> impl Iterator<Item = &str> {
-        self.pending
-            .iter()
-            .rev()
-            .chain(self.outbox.iter().rev())
-            .chain(&self.suggestions)
-            .map(|candidate| candidate.content.as_str())
-            .chain(
-                self.screen
-                    .iter()
-                    .rev()
-                    .take(30)
-                    .map(|item| item.content.as_str()),
-            )
-    }
-
-    /// 不该再出现的文字：近期已有的，加上被人工忽略的。
-    fn settled_output(&self) -> impl Iterator<Item = &str> {
-        self.recent_output()
-            .chain(self.dismissed.iter().map(String::as_str))
-    }
-
-    // ---- 话题 ----
-
-    fn stage(&self, now: u64) -> TopicStage {
-        let elapsed = self
-            .session
-            .map_or(0, |session| now.saturating_sub(session.started_at));
-        topic_stage(Rhythm::Steady, elapsed)
-    }
-
-    fn current_topic(&self) -> Option<&TopicCard> {
-        let id = self.topic_id.as_ref()?;
-        self.config.active_topics().find(|topic| &topic.id == id)
-    }
-
-    /// 选出这一轮围绕的话题：阶段匹配优先，同一话题连续达到上限就换。
-    fn choose_topic(&mut self, stage: TopicStage) {
-        let exhausted = self.topic_streak >= self.config.safety.max_consecutive_per_topic;
-        let topics: Vec<&TopicCard> = self.config.active_topics().collect();
-        let pool: Vec<&&TopicCard> = topics.iter().filter(|topic| topic.stage == stage).collect();
-        let pool = if pool.is_empty() {
-            topics
+        };
+        self.audience_error = None;
+        self.round_failures = 0;
+        self.heard = round.heard;
+        self.interest
+            .push((self.elapsed_ms(now), audience::average_interest(&self.cast)));
+        for message in messages {
+            let recent = self
+                .transcript
+                .lines()
                 .iter()
-                .filter(|topic| topic.stage == TopicStage::Middle)
-                .collect()
-        } else {
-            pool
-        };
-        let current = pool
-            .iter()
-            .position(|topic| Some(&topic.id) == self.topic_id.as_ref());
-        let next = match current {
-            Some(index) if !exhausted => Some(index),
-            Some(index) if pool.len() > 1 => Some((index + 1) % pool.len()),
-            // 只有这一张：先歇一轮。
-            Some(_) => None,
-            None if pool.is_empty() => None,
-            None => Some(0),
-        };
-        let next = next.map(|index| pool[index].id.clone());
-        if next != self.topic_id {
-            self.topic_id = next;
-            self.topic_streak = 0;
+                .rev()
+                .filter(|line| line.source == Source::Audience)
+                .take(RECENT_REACTIONS)
+                .map(|line| line.text.as_str())
+                .chain(
+                    self.queue
+                        .iter()
+                        .map(|(_, reaction)| reaction.text.as_str()),
+                );
+            // 礼物和舰长的文字固定，重复是正常的。
+            let blocked = match message.reaction.kind {
+                InteractionKind::Danmaku | InteractionKind::SuperChat => safety::blocked_reason(
+                    &message.reaction.text,
+                    &self.config,
+                    &self.memory.host_profile,
+                    recent,
+                ),
+                _ => safety::violated_rule(
+                    &message.reaction.text,
+                    &self.config,
+                    &self.memory.host_profile,
+                ),
+            };
+            if blocked.is_none() {
+                self.queue.push((now + message.delay_ms, message.reaction));
+            }
         }
     }
 
-    /// 操作者手动换下一张话题卡，不受阶段限制。
-    pub fn next_topic(&mut self, now: u64) {
-        let shown = self.prompter(now).map(|prompter| prompter.title);
-        let topics: Vec<&TopicCard> = self.config.active_topics().collect();
-        let Some(index) = topics
-            .iter()
-            .position(|topic| Some(&topic.title) == shown.as_ref())
-        else {
-            return;
-        };
-        self.topic_id = Some(topics[(index + 1) % topics.len()].id.clone());
-        self.topic_streak = 0;
-    }
-
-    fn track_topic(&mut self, round: &Round, on_topic: bool) {
-        if !on_topic {
-            self.topic_streak = 0;
-            return;
-        }
-        if round.topic_id == self.topic_id {
-            self.topic_streak = self.topic_streak.saturating_add(1);
-        }
-        let title = round
-            .topic_id
-            .as_ref()
-            .and_then(|id| self.config.topic_cards.iter().find(|topic| &topic.id == id))
-            .map(|topic| topic.title.clone());
-        if let Some(title) = title
-            && !self.tally.topics.contains(&title)
-        {
-            self.tally.topics.push(title);
-        }
-    }
-
-    // ---- 审核与投递 ----
-
-    pub fn adopt(&mut self, id: u64, now: u64) {
-        if let Some(candidate) = self.take_pending(id) {
-            self.deliver(candidate, RecordStatus::Adopted, "人工采用", now);
-        }
-    }
-
-    /// 改写后上屏。触碰安全规则时拒绝，候选保留。
-    pub fn rewrite(&mut self, id: u64, text: &str, now: u64) -> Result<(), String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Err("内容不能为空".into());
-        }
-        if let Some(reason) = safety::violated_rule(text, &self.config, &self.memory.host_profile) {
-            return Err(format!("未上屏：{reason}"));
-        }
-        let Some(mut candidate) = self.take_pending(id) else {
-            return Err("这条候选已经不在队列里".into());
-        };
-        if candidate.content == text {
-            self.deliver(candidate, RecordStatus::Adopted, "人工采用", now);
-            return Ok(());
-        }
-        let note = format!("原文：{}", candidate.content);
-        candidate.content = text.to_string();
-        if let Some(record) = self.record_mut(id) {
-            record.content = text.to_string();
-        }
-        self.tally.rewritten += 1;
-        self.deliver(candidate, RecordStatus::Rewritten, &note, now);
-        Ok(())
-    }
-
-    pub fn ignore(&mut self, id: u64) {
-        if let Some(candidate) = self.take_pending(id) {
-            self.dismissed.push_front(candidate.content);
-            self.dismissed.truncate(MAX_DISMISSED);
-            self.set_status(id, RecordStatus::Ignored, "人工忽略");
-        }
-    }
-
-    fn take_pending(&mut self, id: u64) -> Option<Candidate> {
-        let index = self
-            .pending
-            .iter()
-            .position(|candidate| candidate.id == id)?;
-        Some(self.pending.remove(index))
-    }
-
-    fn deliver(&mut self, candidate: Candidate, status: RecordStatus, note: &str, now: u64) {
-        self.set_status(candidate.id, status, note);
-        self.last_delivery_at = now;
-        self.tally.delivered += 1;
-        let demo = self.session.is_some_and(|session| session.demo);
-        if candidate.remembered {
-            self.tally
-                .regulars
-                .entry(candidate.audience_id)
-                .or_default()
-                .push(candidate.content.clone());
-        }
-        self.screen.push(ScreenItem {
-            id: candidate.id,
-            turn: candidate.turn,
-            kind: candidate.kind,
-            audience_name: candidate.audience_name,
-            content: candidate.content,
-            amount: candidate.amount,
-            shown_at: now,
-            memorable: (!demo && !candidate.remembered).then_some(candidate.style),
-        });
-        if self.screen.len() > MAX_SCREEN {
-            self.screen.remove(0);
-        }
-    }
-
-    /// 把一位上屏过的观众记为熟客。
-    pub fn remember_audience(&mut self, screen_id: u64, now: u64) -> Option<String> {
-        let item = self.screen.iter().find(|item| item.id == screen_id)?;
-        let (name, style) = (item.audience_name.clone(), item.memorable.clone()?);
-        if self
-            .memory
-            .remember_audience(&name, &style, &date_time_label(now))
+    /// 把本场的一位 Agent 观众记为熟客。
+    pub fn remember_audience(&mut self, name: &str, now: u64) {
+        if let Some(member) = self.cast.iter().find(|member| member.name == name)
+            && self.memory.remember_audience(
+                name,
+                &format!("{}：{}", member.group_name, member.background),
+                &date_time_label(now),
+            )
         {
             self.unsaved.memory = true;
         }
-        for item in &mut self.screen {
-            if item.audience_name == name {
-                item.memorable = None;
+    }
+
+    // ---- 提词板 ----
+
+    fn prompt(&mut self, now: u64) {
+        let scene = scene!(self, now);
+        self.prompter.settle(scene.speaking, now);
+        if self.model_ready && self.prompter.due(&scene, now) {
+            self.ask_prompter(false, now);
+        }
+    }
+
+    fn ask_prompter(&mut self, manual: bool, now: u64) {
+        self.last_job += 1;
+        let id = self.last_job;
+        let prompt = self.prompter.ask(id, &scene!(self, now), manual, now);
+        self.jobs.push(Job {
+            id,
+            system: prompter::SYSTEM,
+            prompt,
+            timeout: ROUND_TIMEOUT,
+        });
+    }
+
+    /// 主播要求换一批。
+    pub fn next_direction(&mut self, now: u64) {
+        if !self.running() || !self.prompting() || self.prompter.changing() {
+            return;
+        }
+        if self.model_ready {
+            self.ask_prompter(true, now);
+        } else {
+            self.prompter.next_from_library(&scene!(self, now), now);
+        }
+    }
+
+    pub fn toggle_covered(&mut self, topic: &str, now: u64) {
+        if self.prompting() {
+            self.prompter.toggle_covered(topic);
+            self.refresh_library(now);
+        }
+    }
+
+    /// 正在显示话题库原文时，让它跟上话题库和“讲过”的变化。
+    fn refresh_library(&mut self, now: u64) {
+        let empty = self.prompter.board.directions.is_empty();
+        if self.prompting() && (empty || self.prompter.board.from_library) {
+            self.prompter.show_library(&scene!(self, now), now);
+        }
+    }
+
+    // ---- 练后分析 ----
+
+    /// 分析一场练习；也用于失败后重试。
+    pub fn analyse(&mut self, id: u64) {
+        if !self.model_ready || self.analysing.contains_key(&id) {
+            return;
+        }
+        let Some(index) = self.practices.iter().position(|practice| practice.id == id) else {
+            return;
+        };
+        let practice = &self.practices[index];
+        if !practice.worth_analysing() {
+            return;
+        }
+        let (prompt, truncated) = analysis::prompt(practice, &self.previous_goals(index));
+        let job = self.request(analysis::SYSTEM, prompt, ANALYSIS_TIMEOUT);
+        self.analysis_errors.remove(&id);
+        self.analysing.insert(id, Analysing { job, truncated });
+    }
+
+    /// 上一场有分析的练习里指出的改进点。
+    fn previous_goals(&self, index: usize) -> Vec<String> {
+        self.practices[index + 1..]
+            .iter()
+            .find_map(|practice| practice.analysis.as_ref())
+            .map(|analysis| analysis.goals.clone())
+            .unwrap_or_default()
+    }
+
+    fn finish_analysis(&mut self, id: u64, truncated: bool, result: Result<String, String>) {
+        let Some(index) = self.practices.iter().position(|practice| practice.id == id) else {
+            return;
+        };
+        let goals = self.previous_goals(index);
+        let practice = &mut self.practices[index];
+        match result.and_then(|raw| analysis::parse(&raw, &practice.lines, &goals, truncated)) {
+            Ok(analysis) => {
+                practice.analysis = Some(analysis);
+                self.unsaved.practices = true;
+            }
+            Err(error) => {
+                self.analysis_errors.insert(id, error);
             }
         }
-        Some(name)
     }
 
-    // ---- 记录 ----
-
-    fn record(&mut self, candidate: &Candidate, status: RecordStatus, note: String, now: u64) {
-        let (session, demo) = self
-            .session
-            .map_or((0, false), |session| (session.started_at, session.demo));
-        self.records.insert(
-            0,
-            GenerationRecord {
-                id: candidate.id.to_string(),
-                happened_at: date_time_label(now),
-                kind: candidate.kind,
-                content: candidate.content.clone(),
-                audience_name: candidate.audience_name.clone(),
-                audience_group_name: candidate.group_name.clone(),
-                trigger_reason: candidate.trigger.clone(),
-                status,
-                risk_tags: candidate.tags.clone(),
-                similarity: candidate.similarity,
-                note,
-                demo,
-                session,
-                turn: candidate.turn,
-                quote: candidate.quote.clone(),
-            },
-        );
-        self.records.truncate(MAX_GENERATION_RECORDS);
-        self.unsaved.records = true;
+    pub fn remove_practice(&mut self, id: u64) {
+        self.practices.retain(|practice| practice.id != id);
+        self.analysing.remove(&id);
+        self.analysis_errors.remove(&id);
+        self.unsaved.practices = true;
     }
 
-    fn record_mut(&mut self, id: u64) -> Option<&mut GenerationRecord> {
-        let id = id.to_string();
-        self.records.iter_mut().find(|record| record.id == id)
+    // ---- 模型请求 ----
+
+    fn request(&mut self, system: &'static str, prompt: String, timeout: Duration) -> u64 {
+        self.last_job += 1;
+        self.jobs.push(Job {
+            id: self.last_job,
+            system,
+            prompt,
+            timeout,
+        });
+        self.last_job
     }
 
-    fn set_status(&mut self, id: u64, status: RecordStatus, note: &str) {
-        if status == RecordStatus::Ignored {
-            self.tally.ignored += 1;
+    /// 收回模型结果。已经作废的请求直接忽略。
+    pub fn finish(&mut self, job: u64, result: Result<String, String>, now: u64) {
+        if let Some(round) = self.round.take_if(|round| round.job == job) {
+            self.finish_round(round, result, now);
+        } else if let Some(id) = self
+            .analysing
+            .iter()
+            .find(|(_, analysing)| analysing.job == job)
+            .map(|(id, _)| *id)
+        {
+            if let Some(analysing) = self.analysing.remove(&id) {
+                self.finish_analysis(id, analysing.truncated, result);
+            }
+        } else {
+            let scene = scene!(self, now);
+            self.prompter.finish(job, result, &scene, now);
         }
-        if let Some(record) = self.record_mut(id) {
-            record.status = status;
-            record.note = note.to_string();
-            self.unsaved.records = true;
-        }
+        self.advance(now);
     }
+}
 
-    fn allocate_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PracticeBlocker {
+    NoModel,
+    NoAudience,
+}
+
+/// 场次名称，例如 `12-23 20:41 · 日常杂谈`。
+pub fn practice_label(practice: &Practice) -> String {
+    format!("{} · {}", session_label(practice.id), practice.title)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::default_config;
-    use crate::memory::{MemoryWriteStatus, empty_memory};
-    use serde_json::{Value, json};
+    use crate::memory::empty_memory;
+    use crate::prompter::DirectionKind;
 
     const T0: u64 = 1_700_000_000_000;
+    const S: u64 = 1_000;
 
-    fn engine(model_ready: bool) -> LiveEngine {
-        let mut config = default_config();
-        config.safety.channels = crate::config::Channels {
-            gift: false,
-            super_chat: false,
-            membership: false,
-        };
-        LiveEngine::new(config, empty_memory(), vec![], model_ready, T0)
+    fn engine() -> LiveEngine {
+        LiveEngine::new(default_config(), empty_memory(), vec![], true, T0)
     }
 
-    fn mode(engine: &mut LiveEngine, mode: OutputMode) {
-        engine.update_config(|config| config.safety.output_mode = mode);
+    fn practising() -> LiveEngine {
+        let mut engine = engine();
+        engine.start(Mode::Practice, T0);
+        engine
     }
 
-    /// 按提示词里的 intents 逐条回应。
-    fn reply(job: &GenerationJob, content: impl Fn(usize) -> String) -> Result<String, String> {
-        let prompt: Value = serde_json::from_str(&job.prompt).unwrap();
-        let items: Vec<_> = prompt["intents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .map(|(index, intent)| {
-                json!({"audienceId": intent["audienceId"], "content": content(index)})
-            })
+    fn say(engine: &mut LiveEngine, text: &str, now: u64) {
+        engine.submit_host(Source::Voice, text, now);
+    }
+
+    fn only_job(engine: &mut LiveEngine) -> Job {
+        let mut jobs = engine.take_jobs();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        jobs.remove(0)
+    }
+
+    /// 一轮反应：每条是 (观众, 内容, 延迟秒数)。
+    fn round(interest: u8, messages: &[(&str, &str, u64)]) -> Result<String, String> {
+        let members: Vec<_> = (1..=9)
+            .map(|index| serde_json::json!({"id": format!("v{index}"), "interest": interest, "note": "听着呢"}))
             .collect();
-        Ok(json!({ "items": items }).to_string())
-    }
-
-    fn line(index: usize) -> String {
-        [
-            "门后面是什么呀",
-            "这关我卡了三天",
-            "慢慢来不急",
-            "要不先存档",
-        ][index % 4]
-            .into()
-    }
-
-    #[test]
-    fn voice_reaches_review_then_screen() {
-        let mut engine = engine(true);
-        let job = engine
-            .submit_voice("这里有个隐藏门，我完全没注意到", T0)
-            .unwrap();
-        assert!(job.prompt.contains("隐藏门"));
-        assert!(engine.generating());
-        engine.finish_generation(job.id, reply(&job, line), T0 + 1_000);
-
-        assert!(!engine.pending().is_empty());
-        assert!(engine.screen().is_empty(), "审核前不能上屏");
-        let candidate = engine.pending()[0].clone();
-        assert!(!candidate.local);
-        assert_eq!(candidate.trigger, "主播语音");
-
-        engine.adopt(candidate.id, T0 + 2_000);
-        assert_eq!(engine.screen()[0].content, candidate.content);
-        let record = engine
-            .records()
+        let messages: Vec<_> = messages
             .iter()
-            .find(|r| r.id == candidate.id.to_string());
-        assert_eq!(record.unwrap().status, RecordStatus::Adopted);
+            .map(|(id, text, delay)| serde_json::json!({"id": id, "text": text, "delay": delay}))
+            .collect();
+        Ok(serde_json::json!({"members": members, "messages": messages}).to_string())
+    }
+
+    fn heard(engine: &LiveEngine) -> Vec<&str> {
+        engine
+            .lines()
+            .iter()
+            .filter(|line| line.source == Source::Audience)
+            .map(|line| line.text.as_str())
+            .collect()
     }
 
     #[test]
-    fn without_a_model_local_lines_are_used_immediately() {
-        let mut engine = engine(false);
-        assert_eq!(engine.submit_voice("关键时刻", T0), None);
-        assert!(engine.pending().iter().all(|candidate| candidate.local));
-        assert!(!engine.pending().is_empty());
-        assert_eq!(engine.model_error(), None);
+    fn practice_needs_a_model_and_somebody_to_watch() {
+        let mut engine = LiveEngine::new(default_config(), empty_memory(), vec![], false, T0);
+        assert_eq!(engine.practice_blocker(), Some(PracticeBlocker::NoModel));
+        engine.start(Mode::Practice, T0);
+        assert_eq!(engine.session(), None);
+        engine.start(Mode::Live, T0);
+        assert!(engine.session().is_some(), "直播不依赖模型");
+
+        let mut engine = super::tests::engine();
+        engine.update_config(|config| config.plans[0].audience_group_ids.clear(), T0);
+        assert_eq!(engine.practice_blocker(), Some(PracticeBlocker::NoAudience));
     }
 
     #[test]
-    fn model_failure_falls_back_and_is_reported_until_recovery() {
-        let mut engine = engine(true);
-        let job = engine.submit_voice("你好", T0).unwrap();
-        engine.finish_generation(job.id, Err("HTTP 401".into()), T0 + 100);
-        assert_eq!(engine.model_error(), Some("HTTP 401"));
-        assert!(engine.pending()[0].local);
+    fn the_audience_reacts_to_what_was_said_at_a_readable_pace() {
+        let mut engine = practising();
+        say(&mut engine, "昨天我把钥匙忘在家里了", T0 + 5 * S);
+        let job = only_job(&mut engine);
+        assert!(job.prompt.contains("钥匙忘在家里"));
 
-        let job = engine.submit_voice("关键时刻", T0 + 10_000).unwrap();
-        engine.finish_generation(job.id, reply(&job, line), T0 + 11_000);
-        assert_eq!(engine.model_error(), None);
-    }
-
-    #[test]
-    fn unsafe_results_are_blocked_with_a_reason() {
-        let mut engine = engine(true);
-        let job = engine.submit_voice("你好", T0).unwrap();
-        engine.finish_generation(job.id, reply(&job, |_| "主播你好蠢".into()), T0 + 100);
-        assert!(engine.pending().is_empty());
-        assert_eq!(engine.blocked_count(), 1);
-        assert_eq!(engine.records()[0].status, RecordStatus::Blocked);
-        assert_eq!(engine.records()[0].note, "禁止攻击主播");
-    }
-
-    #[test]
-    fn duplicates_within_one_batch_are_blocked() {
-        let mut engine = engine(true);
-        let job = engine.submit_voice("关键时刻", T0).unwrap();
-        engine.finish_generation(job.id, reply(&job, |_| "门后面是什么".into()), T0 + 100);
-        assert_eq!(engine.pending().len(), 1);
-        assert!(engine.blocked_count() > 0);
-    }
-
-    #[test]
-    fn rate_limit_caps_candidates_per_minute() {
-        let mut engine = engine(false);
-        engine.update_config(|config| config.safety.max_generated_per_minute = 3);
-        for step in 0..8 {
-            engine.submit_voice("关键时刻", T0 + step * 5_000);
-        }
-        assert!(engine.records().len() <= 3 + engine.blocked_count());
-        assert!(engine.rate_limited());
-        // 手动救场不受限。
-        let before = engine.records().len();
-        engine.rescue(Rescue::Question, T0 + 41_000);
-        assert_eq!(engine.records().len(), before + 1);
-        // 一分钟后恢复。
-        engine.submit_voice("关键时刻", T0 + 130_000);
-        assert!(!engine.rate_limited());
-    }
-
-    #[test]
-    fn bursts_are_coalesced_into_the_next_round() {
-        let mut engine = engine(true);
-        let first = engine.submit_voice("第一句", T0).unwrap();
-        assert_eq!(engine.submit_voice("第二句", T0 + 500), None);
-        assert_eq!(engine.submit_voice("第三句", T0 + 900), None);
-        // 首轮结束时间隔仍太短，等下一次 tick。
-        assert_eq!(
-            engine.finish_generation(first.id, reply(&first, line), T0 + 1_000),
-            None
+        // 等结果时说的话攒到下一轮。
+        say(&mut engine, "然后我就去找了物业", T0 + 7 * S);
+        assert!(engine.take_jobs().is_empty());
+        let reply = round(
+            70,
+            &[
+                ("v1", "后来呢", 0),
+                ("v2", "我也干过这事", 0),
+                ("v3", "哈哈", 6),
+            ],
         );
-        assert_eq!(engine.tick(T0 + 2_000), None);
-        let second = engine.tick(T0 + 5_000).unwrap();
-        assert!(second.prompt.contains("第二句") && second.prompt.contains("第三句"));
+        engine.finish(job.id, reply, T0 + 8 * S);
+        assert_eq!(heard(&engine), ["后来呢"]);
+        engine.tick(T0 + 8 * S + 500);
+        assert_eq!(heard(&engine).len(), 1, "两条之间留出间隔");
+        engine.tick(T0 + 10 * S);
+        assert_eq!(heard(&engine).len(), 2);
+        engine.tick(T0 + 14 * S);
+        assert_eq!(heard(&engine).len(), 3);
+
+        let next = only_job(&mut engine);
+        assert!(next.prompt.contains("找了物业") && next.prompt.contains("听着呢"));
+        assert_eq!(engine.interest, [(8 * S, 70)]);
     }
 
     #[test]
-    fn silence_triggers_a_rescue_line_and_can_be_disabled() {
-        let mut engine = engine(true);
-        engine.start(false, T0);
-        assert_eq!(engine.tick(T0 + 44_000), None);
-        let job = engine.tick(T0 + 45_000).unwrap();
-        assert!(job.prompt.contains("沉默 45 秒"));
-        engine.finish_generation(job.id, reply(&job, line), T0 + 46_000);
-        assert_eq!(engine.tick(T0 + 60_000), None, "不会立刻重复触发");
-
-        engine.update_config(|config| config.safety.silence_trigger_seconds = 0);
-        assert_eq!(engine.tick(T0 + 200_000), None);
+    fn nobody_has_to_speak() {
+        let mut engine = practising();
+        say(&mut engine, "嗯，就是，那个，怎么说呢", T0 + 5 * S);
+        let job = only_job(&mut engine);
+        engine.finish(job.id, round(20, &[]), T0 + 7 * S);
+        engine.tick(T0 + 30 * S);
+        assert!(heard(&engine).is_empty());
+        assert!(engine.audience_error().is_none(), "沉默不是错误");
+        assert!(engine.take_jobs().is_empty(), "没有新内容就不再打扰观众");
     }
 
     #[test]
-    fn echo_live_enriches_but_does_not_interrupt_voice() {
-        let mut engine = engine(true);
-        assert_eq!(engine.submit_echo_live("未开播时忽略", T0), None);
-        let job = engine.submit_voice("先聊两句", T0).unwrap();
-        engine.finish_generation(job.id, reply(&job, line), T0 + 100);
-        assert_eq!(engine.submit_echo_live("补充字幕", T0 + 10_000), None);
+    fn a_failure_is_shown_and_never_filled_with_made_up_danmaku() {
+        let mut engine = practising();
+        say(&mut engine, "听得到吗", T0 + S);
+        let job = only_job(&mut engine);
+        engine.finish(job.id, Err("请求超时".into()), T0 + 2 * S);
+        assert_eq!(engine.audience_error(), Some("请求超时"));
+        assert!(heard(&engine).is_empty());
+        engine.tick(T0 + 10 * S);
+        assert!(engine.take_jobs().is_empty(), "失败后等久一点");
+        engine.tick(T0 + 18 * S);
+        let again = only_job(&mut engine);
+        assert!(
+            again.prompt.contains(r#""newLines":[1]"#),
+            "没听到的内容要补听"
+        );
+        engine.finish(again.id, round(50, &[]), T0 + 19 * S);
+        assert_eq!(engine.audience_error(), None);
+    }
+
+    #[test]
+    fn silence_lets_the_audience_speak_first() {
+        let mut engine = practising();
+        engine.tick(T0 + 44 * S);
+        assert!(engine.take_jobs().is_empty());
+        engine.tick(T0 + 45 * S);
+        let job = only_job(&mut engine);
+        assert!(job.prompt.contains(r#""silenceSeconds":45"#));
+        engine.finish(job.id, round(30, &[]), T0 + 46 * S);
+        engine.tick(T0 + 60 * S);
+        assert!(engine.take_jobs().is_empty());
+        engine.set_speaking(true, T0 + 80 * S);
+        engine.tick(T0 + 95 * S);
+        assert!(engine.take_jobs().is_empty(), "正在说话不算安静");
+        engine.set_speaking(false, T0 + 96 * S);
+        engine.update_config(|config| config.safety.silence_trigger_seconds = 0, T0);
+        engine.tick(T0 + 900 * S);
+        assert!(engine.take_jobs().is_empty(), "关掉之后一直等主播");
+    }
+
+    #[test]
+    fn rules_and_the_minute_limit_still_apply() {
+        let mut engine = practising();
+        engine.update_config(|config| config.safety.max_generated_per_minute = 2, T0);
+        say(&mut engine, "开播了", T0);
+        let job = only_job(&mut engine);
+        let reply = round(
+            50,
+            &[
+                ("v1", "主播你好蠢", 0),
+                ("v2", "来了来了", 0),
+                ("v3", "多的一条", 0),
+            ],
+        );
+        engine.finish(job.id, reply, T0 + S);
+        assert_eq!(heard(&engine), ["来了来了"], "先按上限取两条，再去掉违规的");
+        say(&mut engine, "今天聊搬家", T0 + 10 * S);
+        let job = only_job(&mut engine);
+        engine.finish(job.id, round(50, &[("v1", "搬哪去了", 0)]), T0 + 11 * S);
+        say(&mut engine, "搬到了隔壁", T0 + 20 * S);
+        assert!(engine.take_jobs().is_empty(), "这一分钟已经够了");
+        engine.tick(T0 + 62 * S);
+        assert_eq!(engine.take_jobs().len(), 1);
+    }
+
+    #[test]
+    fn pausing_drops_the_round_and_stops_the_clock() {
+        let mut engine = practising();
+        say(&mut engine, "先说到这", T0 + 5 * S);
+        let job = only_job(&mut engine);
+        engine.set_paused(true, T0 + 6 * S);
+        engine.finish(job.id, round(50, &[("v1", "迟到的弹幕", 0)]), T0 + 7 * S);
+        say(&mut engine, "暂停时说的话", T0 + 8 * S);
+        engine.tick(T0 + 200 * S);
+        assert_eq!(engine.lines().len(), 1);
+        engine.set_paused(false, T0 + 206 * S);
+        assert_eq!(engine.elapsed_ms(T0 + 206 * S), 6 * S);
+        engine.tick(T0 + 206 * S);
+        assert!(only_job(&mut engine).prompt.contains("先说到这"));
+        say(&mut engine, "继续", T0 + 208 * S);
+        assert!(crate::transcript::long_pauses(engine.lines()).is_empty());
+    }
+
+    #[test]
+    fn spoken_lines_remember_when_they_began() {
+        let mut engine = practising();
+        engine.set_speaking(true, T0 + 10 * S);
+        engine.set_speaking(false, T0 + 16 * S);
+        say(&mut engine, "说了大约五秒", T0 + 16 * S);
+        let line = &engine.lines()[0];
+        assert_eq!((line.at, line.until), (10 * S, 16 * S - SENTENCE_PAUSE_MS));
+        say(&mut engine, "这句是打字", T0 + 30 * S);
+        assert_eq!(engine.lines()[1].at, 30 * S);
+    }
+
+    fn story(engine: &mut LiveEngine, from: u64) {
+        for (index, text) in [
+            "我昨天出门的时候把钥匙忘在桌上了，走到楼下才想起来",
+            "物业说开锁师傅要两个小时以后才能到，我就坐在楼梯上等",
+            "结果隔壁的阿姨请我进去吃了一顿饺子，还聊了很久",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            say(engine, text, from + index as u64 * 5 * S);
+        }
+        engine.take_jobs();
+    }
+
+    #[test]
+    fn a_practice_is_kept_analysed_and_compared_with_the_last_one() {
+        let mut engine = practising();
+        story(&mut engine, T0 + S);
+        let first = engine.end(T0 + 60 * S).unwrap();
+        assert!(engine.take_unsaved().practices);
+        assert_eq!(engine.practices()[0].duration_ms, 60 * S);
+        assert_eq!(engine.analysis_state(first), Some(AnalysisState::Running));
+
+        let job = only_job(&mut engine);
+        engine.finish(job.id, Err("请求超时".into()), T0 + 61 * S);
+        assert_eq!(
+            engine.analysis_state(first),
+            Some(AnalysisState::Failed("请求超时".into()))
+        );
+        engine.analyse(first);
+        let job = only_job(&mut engine);
+        let raw = r#"{"points":[{"area":"story","line":2,"quote":"我就坐在楼梯上等","comment":"这里可以加快","rewrite":"等了两小时"}],"goals":["早点说饺子"]}"#;
+        engine.finish(job.id, Ok(raw.into()), T0 + 62 * S);
+        assert_eq!(engine.analysis_state(first), None);
+        assert_eq!(
+            engine.practices()[0]
+                .analysis
+                .as_ref()
+                .unwrap()
+                .points
+                .len(),
+            1
+        );
+
+        engine.start(Mode::Practice, T0 + 100 * S);
+        story(&mut engine, T0 + 101 * S);
+        let second = engine.end(T0 + 160 * S).unwrap();
+        assert!(only_job(&mut engine).prompt.contains("早点说饺子"));
+        engine.remove_practice(second);
+        assert_eq!(engine.practices().len(), 1);
+        assert!(engine.memory().session_recaps.is_empty(), "练习不写记忆");
+    }
+
+    #[test]
+    fn an_empty_practice_leaves_nothing_and_a_short_one_is_not_analysed() {
+        let mut engine = practising();
+        assert_eq!(engine.end(T0 + S), None);
+        assert!(engine.practices().is_empty());
+        engine.start(Mode::Practice, T0);
+        say(&mut engine, "试音", T0 + S);
+        engine.take_jobs();
+        let id = engine.end(T0 + 2 * S).unwrap();
+        assert!(engine.take_jobs().is_empty());
+        assert_eq!(engine.analysis_state(id), None);
+    }
+
+    #[test]
+    fn regulars_come_back_in_the_next_practice() {
+        let mut engine = practising();
+        let name = engine.cast[4].name.clone();
+        engine.remember_audience(&name, T0);
+        engine.remember_audience("不存在的人", T0);
+        assert_eq!(engine.memory().audience_profiles.len(), 1);
+        engine.end(T0);
+        engine.start(Mode::Practice, T0 + S);
+        assert!(engine.cast[0].remembered && engine.cast[0].name == name);
+    }
+
+    #[test]
+    fn live_uses_real_danmaku_only_and_writes_one_recap() {
+        let mut engine = engine();
+        engine.start(Mode::Live, T0);
+        assert!(
+            engine.prompter().board.from_library,
+            "模型回答之前先用话题库"
+        );
+        engine.submit_reaction(
+            Reaction {
+                name: "真实观众甲".into(),
+                text: "主播会做饭吗".into(),
+                ..Reaction::default()
+            },
+            T0 + 20 * S,
+        );
+        let job = only_job(&mut engine);
+        assert_eq!(job.system, prompter::SYSTEM);
+        assert!(job.prompt.contains("主播会做饭吗") && !job.prompt.contains("真实观众甲"));
+        let raw = r#"{"covered":["topic-opening"],"directions":[{"type":"reply","line":1,"say":"会一点，拿手的是蛋炒饭"}]}"#;
+        engine.finish(job.id, Ok(raw.into()), T0 + 21 * S);
+        assert_eq!(
+            engine.prompter().board.directions[0].kind,
+            DirectionKind::Reply
+        );
+        engine.tick(T0 + 200 * S);
         assert!(
             engine
-                .context
-                .snapshot(T0 + 10_000)
+                .take_jobs()
                 .iter()
-                .any(|event| event.content == "补充字幕")
+                .all(|job| job.system == prompter::SYSTEM)
         );
-        assert!(engine.submit_echo_live("主播只打字", T0 + 70_000).is_some());
+
+        assert_eq!(engine.end(T0 + 3_600 * S), None);
+        let recap = &engine.memory().session_recaps[0];
+        assert_eq!(recap.summary, "播了 1:00:00，聊过：今天播什么。");
+        assert!(engine.memory().audience_profiles.is_empty());
+        assert!(engine.practices().is_empty());
     }
 
     #[test]
-    fn pause_discards_the_round_and_stops_generation() {
-        let mut engine = engine(true);
-        let job = engine.submit_voice("你好", T0).unwrap();
-        engine.set_paused(true, T0 + 100);
-        assert_eq!(
-            engine.finish_generation(job.id, reply(&job, line), T0 + 200),
-            None
-        );
-        assert!(engine.pending().is_empty());
-        assert_eq!(engine.submit_voice("继续说", T0 + 10_000), None);
-        assert_eq!(engine.tick(T0 + 200_000), None);
-        engine.set_paused(false, T0 + 200_000);
-        assert!(engine.submit_voice("回来了", T0 + 201_000).is_some());
+    fn the_board_is_off_in_practice_unless_asked_for() {
+        let mut engine = practising();
+        assert!(!engine.prompting());
+        engine.next_direction(T0 + S);
+        assert!(engine.take_jobs().is_empty());
+        engine.set_prompter_in_practice(true, T0 + S);
+        assert!(!engine.prompter().board.directions.is_empty());
+        engine.next_direction(T0 + S);
+        engine.next_direction(T0 + S);
+        assert_eq!(engine.take_jobs().len(), 1, "连按只请求一次");
+        engine.submit_reaction(Reaction::default(), T0 + 2 * S);
+        assert!(engine.lines().is_empty(), "练习不混入真实弹幕");
     }
 
     #[test]
-    fn auto_output_paces_delivery_and_holds_flagged_items() {
-        let mut engine = engine(true);
-        engine.update_config(|config| {
-            config.safety.output_mode = OutputMode::AutoAssist;
-        });
-        let job = engine.submit_voice("关键时刻", T0).unwrap();
-        engine.finish_generation(job.id, reply(&job, line), T0 + 100);
-        assert!(engine.screen().is_empty());
-        engine.tick(T0 + 200);
-        assert_eq!(engine.screen().len(), 1);
-        engine.tick(T0 + 700);
-        assert_eq!(engine.screen().len(), 1, "两条之间留出间隔");
-        engine.tick(T0 + 2_800);
-        assert_eq!(engine.screen().len(), 2);
-
-        // 模拟付费一律进审核。
-        let intent = Intent {
-            audience_id: "x".into(),
-            audience_name: "x".into(),
-            group_name: "x".into(),
-            style: vec![],
-            background: String::new(),
-            instructions: None,
-            memory_scope: crate::config::MemoryScope::CurrentSessionOnly,
-            remembered: false,
-            kind: InteractionKind::Gift,
-            reaction: Reaction::Spending,
-            intensity: 3,
-            on_topic: false,
-        };
-        let round = Round {
-            id: 0,
-            started_at: T0,
-            trigger: Trigger::Voice,
-            turn: None,
-            quote: String::new(),
-            topic_id: None,
-            intents: vec![intent.clone()],
-        };
-        let before = engine.pending().len();
-        let item = Generated {
-            intent,
-            content: "荧光棒 x1".into(),
-            amount: None,
-        };
-        engine.accept_items(&round, vec![item], false, T0 + 3_000);
-        assert_eq!(engine.pending().len(), before + 1);
-    }
-
-    #[test]
-    fn prompt_only_never_queues_or_shows() {
-        let mut engine = engine(false);
-        mode(&mut engine, OutputMode::PromptOnly);
-        engine.submit_voice("关键时刻", T0);
-        engine.tick(T0 + 10_000);
-        assert!(engine.pending().is_empty() && engine.screen().is_empty());
-        assert!(engine.suggestions().count() > 0);
-        assert_eq!(engine.records()[0].status, RecordStatus::Prompted);
-    }
-
-    #[test]
-    fn switching_modes_moves_undelivered_items() {
-        let mut engine = engine(false);
-        mode(&mut engine, OutputMode::AutoAssist);
-        engine.submit_voice("关键时刻", T0);
-        mode(&mut engine, OutputMode::ManualReview);
-        assert!(!engine.pending().is_empty());
-        mode(&mut engine, OutputMode::PromptOnly);
-        assert!(engine.pending().is_empty());
-        assert!(
-            engine
-                .records()
-                .iter()
-                .all(|r| r.status != RecordStatus::Pending)
-        );
-    }
-
-    #[test]
-    fn rewrite_is_checked_and_keeps_the_original() {
-        let mut engine = engine(false);
-        engine.submit_voice("你好", T0);
-        let candidate = engine.pending()[0].clone();
-        assert!(engine.rewrite(candidate.id, "主播你好蠢", T0 + 1).is_err());
-        assert_eq!(engine.pending().len(), 1, "被拒后候选保留");
-        engine.rewrite(candidate.id, "换个说法", T0 + 1).unwrap();
-        assert_eq!(engine.screen()[0].content, "换个说法");
-        let record = &engine.records()[0];
-        assert_eq!(record.status, RecordStatus::Rewritten);
-        assert_eq!(record.note, format!("原文：{}", candidate.content));
-    }
-
-    #[test]
-    fn stale_candidates_expire() {
-        let mut engine = engine(false);
-        engine.submit_voice("你好", T0);
-        engine.set_paused(true, T0 + 1);
-        engine.tick(T0 + PENDING_TTL_MS + 1);
-        assert!(engine.pending().is_empty());
-        assert_eq!(engine.records()[0].status, RecordStatus::Ignored);
-    }
-
-    #[test]
-    fn topic_changes_after_consecutive_limit() {
-        let mut engine = engine(false);
-        engine.update_config(|config| {
-            config.safety.max_consecutive_per_topic = 2;
-            let mut second = crate::config::new_topic("second".into());
-            second.title = "第二张".into();
-            config.topic_cards.push(second);
-            config.plans[0].topic_card_ids = vec!["topic-choice".into(), "second".into()];
-        });
-        engine.choose_topic(TopicStage::Middle);
-        assert_eq!(engine.topic_id.as_deref(), Some("topic-choice"));
-        engine.topic_streak = 2;
-        engine.choose_topic(TopicStage::Middle);
-        assert_eq!(engine.topic_id.as_deref(), Some("second"));
-
-        engine.update_config(|config| {
-            config.plans[0].topic_card_ids = vec!["second".into()];
-        });
-        engine.topic_streak = 2;
-        engine.choose_topic(TopicStage::Middle);
-        assert_eq!(engine.topic_id, None, "只有一张时歇一轮");
-    }
-
-    #[test]
-    fn operator_can_switch_the_prompter() {
-        let mut engine = engine(false);
-        engine.start(false, T0);
-        let first = engine.prompter(T0).unwrap();
-        assert_eq!(first.stage, TopicStage::Opening);
-        engine.next_topic(T0);
-        assert_ne!(engine.prompter(T0).unwrap().title, first.title);
-    }
-
-    #[test]
-    fn ending_writes_one_recap_and_quarantines_profile_guesses() {
-        let mut engine = engine(false);
-        engine.submit_voice("你好", T0);
-        let id = engine.pending()[0].id;
-        engine.adopt(id, T0 + 1);
-        assert!(engine.remember_audience(id, T0 + 2).is_some());
-        assert!(engine.remember_audience(id, T0 + 3).is_none());
-        let audience = engine.memory().audience_profiles[0].clone();
-        let lines = ["第一句", "第二句", "第三句", "第四句"].map(String::from);
-        engine.tally.regulars.insert(audience.id, lines.into());
-
-        engine.end(T0 + 600_000);
-
-        assert!(engine.session().is_none());
-        assert_eq!(engine.memory().session_recaps.len(), 1);
-        assert!(
-            engine.memory().session_recaps[0]
-                .summary
-                .contains("时长 10:00")
-        );
-        assert!(engine.memory().audience_profiles[0].memories.is_empty());
-        let guess = &engine.memory().write_records[0];
-        assert_eq!(guess.status, MemoryWriteStatus::Quarantined);
-        assert_eq!(guess.summary, "之前说过「第二句」「第三句」「第四句」");
-    }
-
-    #[test]
-    fn regulars_are_remembered_by_what_reached_the_screen() {
-        let mut engine = engine(true);
-        engine.update_memory(|memory| {
-            memory.remember_audience("小满", "接梗", "12-23 20:00:00");
-        });
-        let id = engine.memory().audience_profiles[0].id.clone();
-        for step in 0..30 {
-            let now = T0 + step * 60_000;
-            let job = engine.submit_voice("关键时刻", now).unwrap();
-            engine.finish_generation(job.id, reply(&job, |i| format!("{step}{i}")), now + 1);
-            for candidate in engine.pending().to_vec() {
-                engine.adopt(candidate.id, now + 2);
-            }
+    fn without_a_model_the_board_walks_through_the_library() {
+        let mut engine = LiveEngine::new(default_config(), empty_memory(), vec![], false, T0);
+        engine.start(Mode::Live, T0);
+        let first = engine.prompter().board.clone();
+        engine.next_direction(T0 + S);
+        assert_ne!(engine.prompter().board, first);
+        assert!(engine.take_jobs().is_empty());
+        for id in ["topic-opening", "topic-choice", "topic-cold"] {
+            engine.toggle_covered(id, T0 + S);
         }
-        let said: Vec<_> = engine
-            .records()
-            .iter()
-            .filter(|record| record.audience_name == "小满")
-            .map(|record| record.content.clone())
-            .collect();
-        assert_eq!(engine.tally.regulars[&id].len(), said.len());
-        assert!(engine.tally.regulars[&id].contains(&said[0]));
-    }
-
-    #[test]
-    fn ignored_lines_do_not_come_back_this_session() {
-        let mut engine = engine(true);
-        let job = engine.submit_voice("你好", T0).unwrap();
-        engine.finish_generation(job.id, reply(&job, line), T0 + 100);
-        let ignored = engine.pending()[0].clone();
-        engine.ignore(ignored.id);
-
-        let job = engine.submit_voice("继续", T0 + 20_000).unwrap();
-        let prompt: Value = serde_json::from_str(&job.prompt).unwrap();
-        assert_eq!(prompt["dismissed"], json!([ignored.content]));
-        engine.finish_generation(job.id, reply(&job, line), T0 + 20_100);
-        assert_eq!(engine.blocked_count(), 1);
-        assert_ne!(
-            engine.pending().first().map(|c| &c.content),
-            Some(&ignored.content)
-        );
-
-        // 只在本场有效。
-        engine.end(T0 + 30_000);
-        let job = engine.submit_voice("你好", T0 + 40_000).unwrap();
-        engine.finish_generation(job.id, reply(&job, line), T0 + 40_100);
-        assert_eq!(engine.pending()[0].content, ignored.content);
-    }
-
-    #[test]
-    fn host_taboos_are_blocked_like_banned_phrases() {
-        let mut engine = engine(true);
-        engine.update_memory(|memory| {
-            memory.host_profile.taboo_topics = vec!["前任".into(), " ".into()];
-        });
-        let job = engine.submit_voice("你好", T0).unwrap();
-        engine.finish_generation(job.id, reply(&job, |_| "讲讲你前任".into()), T0 + 100);
-        assert_eq!(engine.records()[0].status, RecordStatus::Blocked);
-
-        let job = engine.submit_voice("继续", T0 + 20_000).unwrap();
-        engine.finish_generation(job.id, reply(&job, line), T0 + 20_100);
-        let id = engine.pending()[0].id;
-        assert!(engine.rewrite(id, "你前任呢", T0 + 21_000).is_err());
-    }
-
-    #[test]
-    fn demo_and_empty_sessions_leave_memory_alone() {
-        let mut engine = engine(false);
-        engine.start(true, T0);
-        engine.submit_voice("演练台词", T0);
-        let id = engine.pending()[0].id;
-        engine.adopt(id, T0 + 1);
-        assert!(engine.records()[0].demo);
-        assert!(engine.remember_audience(id, T0 + 1).is_none());
-        engine.end(T0 + 60_000);
-        engine.start(false, T0 + 70_000);
-        engine.end(T0 + 80_000);
-        assert_eq!(engine.memory(), &empty_memory());
-        assert!(!engine.take_unsaved().memory);
-    }
-
-    #[test]
-    fn output_knows_which_turn_it_answers() {
-        let mut engine = engine(false);
-        engine.submit_voice("今天先聊聊那张地图", T0);
-        let answer = engine.pending()[0].clone();
-        assert_eq!(engine.turns()[0].id, answer.turn);
-        assert_eq!(answer.quote, "今天先聊聊那张地图");
-        engine.adopt(answer.id, T0 + 1);
-        assert_eq!(engine.screen()[0].turn, answer.turn);
-
-        // 救场没有对应的话，自成一个话轮。
-        engine.rescue(Rescue::Question, T0 + 10_000);
-        let rescue = engine.turns().last().unwrap();
-        assert_eq!(rescue.kind, TurnKind::Rescue);
-        let line = engine.pending().last().unwrap();
-        assert_eq!((line.turn, line.quote.as_str()), (rescue.id, ""));
-
-        let record = &engine.records()[0];
-        assert_eq!((record.session, record.turn), (T0, rescue.id));
-    }
-
-    #[test]
-    fn leftover_pending_records_are_closed_on_start() {
-        let mut first = engine(false);
-        first.submit_voice("今天先聊聊那张地图", T0);
-        let left = first.records().to_vec();
-        assert!(
-            left.iter()
-                .any(|record| record.status == RecordStatus::Pending)
-        );
-
-        let next = LiveEngine::new(default_config(), empty_memory(), left, false, T0 + 1_000);
-        assert!(next.pending().is_empty());
-        assert!(
-            next.records()
-                .iter()
-                .all(|record| record.status != RecordStatus::Pending)
-        );
-    }
-
-    #[test]
-    fn outline_reaches_the_prompt() {
-        let mut engine = engine(true);
-        engine.update_config(|config| {
-            config.outline.opening = "先报平安".into();
-            config.outline.interaction_points = vec!["投票选地图".into()];
-            config.outline.closing = "预告周五联动".into();
-        });
-        let prompt = engine.submit_voice("今天先聊聊", T0).unwrap().prompt;
-        for part in ["先报平安", "投票选地图", "预告周五联动"] {
-            assert!(prompt.contains(part), "缺少 {part}");
-        }
+        assert!(engine.prompter().board.directions.is_empty());
+        engine.toggle_covered("topic-cold", T0 + S);
+        assert_eq!(engine.prompter().board.directions[0].about, "最近的小事");
     }
 }

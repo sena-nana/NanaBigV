@@ -5,8 +5,9 @@ use crate::navigation::{Layer, Page, Place};
 use crate::pages::live::session_state;
 use crate::pages::{prepare, review, settings, voice};
 use crate::ui::Ui;
-use crate::widgets::{note, scroll, styled};
-use bigv_core::config::{GenerationRecord, LiveAssistConfig};
+use crate::widgets::{scroll, styled};
+use bigv_core::analysis::Practice;
+use bigv_core::config::LiveAssistConfig;
 use nana_ui::core::Icon;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{El, IntoView, computed, dynamic, list_item, status_dot, widget};
@@ -26,25 +27,27 @@ const SECTIONS: [(&str, &[Entry]); 3] = [
         &[
             (icons::LAYOUT_LIST, "方案", Place::Plan(None)),
             (icons::USERS, "观众组", Place::Groups(None)),
-            (icons::CARDS, "话题卡", Place::Topics(None)),
-            (icons::NOTEBOOK, "梗库与大纲", Place::Script),
+            (icons::CARDS, "话题库", Place::Topics(None)),
+            (icons::NOTEBOOK, "梗库", Place::Script),
         ],
     ),
     (
         "回看",
         &[
-            (icons::HISTORY, "场次", Place::Session(None)),
-            (icons::BRAIN, "长期记忆", Place::Memory(Layer::Waiting)),
+            (icons::HISTORY, "练习记录", Place::Practice(None)),
+            (icons::BRAIN, "长期记忆", Place::Memory(Layer::Host)),
         ],
     ),
     (
         "设置",
         &[
             (icons::MICROPHONE, "主播语音", Place::Voice),
-            (icons::SPARKLES, "生成模型", Place::Model),
-            (icons::ADJUSTMENTS, "输出与节奏", Place::Output),
+            (icons::SPARKLES, "模型", Place::Model),
+            (icons::ADJUSTMENTS, "练习节奏", Place::Pacing),
             (icons::SHIELD_CHECK, "安全与质量", Place::Safety),
+            (icons::BRAND_BILIBILI, "B 站直播间", Place::Bilibili),
             (icons::KEYBOARD, "Echo-Live", Place::EchoLive),
+            (icons::WINDOW, "窗口与快捷键", Place::Window),
             (icons::PALETTE, "外观与数据", Place::General),
         ],
     ),
@@ -55,8 +58,10 @@ pub fn view(ui: Ui) -> impl IntoView {
         let Page::Manage(place) = ui.page.get() else {
             return Place::Plan(None);
         };
-        ui.config
-            .with(|config| ui.records.with(|records| settle(place, config, records)))
+        ui.config.with(|config| {
+            ui.practices
+                .with(|practices| settle(place, config, practices))
+        })
     });
     widget(Stack::fill_row(0.0).min_height(LengthSpec::Px(0.0))).children((
         sidebar(ui, move || place.get()),
@@ -66,12 +71,14 @@ pub fn view(ui: Ui) -> impl IntoView {
             Place::Groups(id) => prepare::groups(ui, id.clone()),
             Place::Topics(id) => prepare::topics(ui, id.clone()),
             Place::Script => prepare::script(ui),
-            Place::Session(id) => review::session(ui, *id),
+            Place::Practice(id) => review::practice(ui, *id),
             Place::Memory(layer) => review::memory(ui, *layer),
             Place::Voice => voice::view(ui),
             Place::Model => settings::model(ui),
-            Place::Output => settings::output(ui),
+            Place::Pacing => settings::pacing(ui),
             Place::Safety => settings::safety(ui),
+            Place::Bilibili => settings::bilibili(ui),
+            Place::Window => settings::window(ui),
             Place::EchoLive => settings::echo_live(ui),
             Place::General => settings::general(ui),
         }),
@@ -79,7 +86,7 @@ pub fn view(ui: Ui) -> impl IntoView {
 }
 
 /// 把“没指定”或已被删除的对象换成实际存在的一项。
-fn settle(place: Place, config: &LiveAssistConfig, records: &[GenerationRecord]) -> Place {
+fn settle(place: Place, config: &LiveAssistConfig, practices: &[Practice]) -> Place {
     fn pick(id: Option<String>, mut ids: impl Iterator<Item = String> + Clone) -> Option<String> {
         id.filter(|id| ids.clone().any(|entry| &entry == id))
             .or_else(|| ids.next())
@@ -97,10 +104,10 @@ fn settle(place: Place, config: &LiveAssistConfig, records: &[GenerationRecord])
             let ids = config.topic_cards.iter().map(|topic| topic.id.clone());
             Place::Topics(pick(id, ids))
         }
-        // 记录新的在前，默认看最近一场。
-        Place::Session(id) => Place::Session(
-            id.filter(|id| records.iter().any(|record| record.session == *id))
-                .or_else(|| records.first().map(|record| record.session)),
+        // 新的在前，默认看最近一场。
+        Place::Practice(id) => Place::Practice(
+            id.filter(|id| practices.iter().any(|practice| practice.id == *id))
+                .or_else(|| practices.first().map(|practice| practice.id)),
         ),
         place => place,
     }
@@ -202,7 +209,7 @@ fn nav_row(
     widget(row).selected(selected).leading(glyph(icon, on))
 }
 
-/// 离开直播台时，仍然看得到直播状态和待审核的数量。
+/// 离开直播台时，仍然看得到场次状态。
 fn live_card(ui: Ui) -> impl IntoView {
     widget(
         Stack::row(0.0)
@@ -222,7 +229,5 @@ fn live_card(ui: Ui) -> impl IntoView {
             SemanticColorRole::Text,
         )
         .flex_grow(Some(1.0)),
-        note(move || format!("待审 {}", ui.pending.with(Vec::len)))
-            .visible(move || !ui.pending.with(Vec::is_empty)),
     ))
 }

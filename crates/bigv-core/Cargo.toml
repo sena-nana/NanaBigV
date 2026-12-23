@@ -3,15 +3,20 @@ name = "bigv-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "NaNaBigV 直播互动引擎：上下文、编排、安全、投递与记忆，不依赖界面"
+description = "NaNaBigV 直播逻辑：Agent 观众、练后分析、提词板、真实弹幕与记忆，不依赖界面"
 
 [lib]
 doctest = false
 
 [dependencies]
+brotli-decompressor = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
+hmac = "0.13"
+md-5 = "0.11"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tungstenite = "0.26"
+sha2 = "0.11"
+tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 

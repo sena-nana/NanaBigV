@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const RESPONSE_SNIPPET_LIMIT: usize = 240;
-const PROVIDER_HTTP_TIMEOUT_SECONDS: u64 = 30;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -270,17 +270,17 @@ struct ProviderClient {
 
 impl ProviderClient {
     fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
-        Self::from_config(config, true)
+        Self::from_config(config, true, DEFAULT_TIMEOUT)
     }
 
-    fn new_for_model_list(config: ProviderConfig) -> Result<Self, ProviderError> {
-        Self::from_config(config, false)
-    }
-
-    fn from_config(config: ProviderConfig, require_model: bool) -> Result<Self, ProviderError> {
+    fn from_config(
+        config: ProviderConfig,
+        require_model: bool,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
         let config = config.normalized(true, require_model)?;
         let http = Client::builder()
-            .timeout(Duration::from_secs(PROVIDER_HTTP_TIMEOUT_SECONDS))
+            .timeout(timeout)
             .build()
             .map_err(|error| ProviderError::transport(format!("创建 HTTP 客户端失败：{error}")))?;
 
@@ -303,13 +303,12 @@ impl ProviderClient {
         }
     }
 
-    fn build_json_generation_request(&self, prompt: String) -> ProviderRequest {
+    fn build_json_generation_request(&self, system: &str, prompt: String) -> ProviderRequest {
         ProviderRequest {
             messages: vec![
                 ProviderMessage {
                     role: "system".to_string(),
-                    content: "你是 NaNaBigV 的本地单直播间互动生成层。只返回符合用户约束的 JSON，不要输出解释。"
-                        .to_string(),
+                    content: system.to_string(),
                 },
                 ProviderMessage {
                     role: "user".to_string(),
@@ -399,7 +398,7 @@ impl ProviderClient {
         }
     }
 
-    fn generate_json(&self, prompt: String) -> ProviderJsonGenerationResult {
+    fn generate_json(&self, system: &str, prompt: String) -> ProviderJsonGenerationResult {
         if prompt.trim().is_empty() {
             return ProviderJsonGenerationResult::failure(ProviderError::invalid_config(
                 "生成提示词不能为空",
@@ -407,7 +406,7 @@ impl ProviderClient {
             ));
         }
 
-        let request = self.build_json_generation_request(prompt);
+        let request = self.build_json_generation_request(system, prompt);
         let (response_body, latency_ms) = match self.execute(&request) {
             Ok(result) => result,
             Err(error) => return ProviderJsonGenerationResult::failure(error),
@@ -555,15 +554,20 @@ pub fn test_connection(config: ProviderConfig) -> ProviderProbeResult {
 }
 
 pub fn list_models(config: ProviderConfig) -> ProviderModelListResult {
-    match ProviderClient::new_for_model_list(config) {
+    match ProviderClient::from_config(config, false, DEFAULT_TIMEOUT) {
         Ok(client) => client.list_models(),
         Err(error) => ProviderModelListResult::failure(error),
     }
 }
 
-pub fn generate_json(config: ProviderConfig, prompt: String) -> ProviderJsonGenerationResult {
-    match ProviderClient::new(config) {
-        Ok(client) => client.generate_json(prompt),
+pub fn generate_json(
+    config: ProviderConfig,
+    system: &str,
+    prompt: String,
+    timeout: Duration,
+) -> ProviderJsonGenerationResult {
+    match ProviderClient::from_config(config, true, timeout) {
+        Ok(client) => client.generate_json(system, prompt),
         Err(error) => ProviderJsonGenerationResult::failure(error),
     }
 }
@@ -639,7 +643,7 @@ mod tests {
     fn json_generation_request_uses_json_mode_and_user_prompt() {
         let client = ProviderClient::new(sample_config()).unwrap();
         let body = client.build_request_body(
-            &client.build_json_generation_request("{\"items\":[]}".to_string()),
+            &client.build_json_generation_request("只返回 JSON", "{\"items\":[]}".to_string()),
         );
 
         assert_eq!(body["model"], json!("gpt-4.1-mini"));

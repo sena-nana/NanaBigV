@@ -30,8 +30,8 @@ pub fn view(ui: Ui) -> AnyView {
                 None,
                 vec![
                     toggle(
-                        "直播时听主播说话",
-                        "暂停、结束和演练时不使用麦克风",
+                        "练习和直播时听你说话",
+                        "暂停和结束后不使用麦克风",
                         move || ui.settings.with(|settings| settings.voice_input),
                         move |on| ui.edit_settings(move |settings| settings.voice_input = on),
                     ),

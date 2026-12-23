@@ -72,7 +72,7 @@ fn add_group(ui: Ui, plan: String) {
     open(ui, place);
 }
 
-/// 新建话题卡并加入 `plan`，然后打开它。
+/// 新建话题并加入 `plan`，然后打开它。
 fn add_topic(ui: Ui, plan: String, stage: TopicStage) {
     let id = format!("topic-{}", now_ms());
     let place = Place::Topics(Some(id.clone()));

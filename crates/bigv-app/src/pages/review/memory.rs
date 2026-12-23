@@ -40,11 +40,11 @@ impl Layer {
 
     fn summary(self) -> &'static str {
         match self {
-            Self::Waiting => "由单场表现归纳而来，确认后才会写入观众画像。",
-            Self::Host => "主播是谁、怎么说话、常聊什么，生成时会参考。",
+            Self::Waiting => "旧版从单场表现归纳的内容，确认后才会写入观众画像。现在不再自动归纳。",
+            Self::Host => "你是谁、怎么说话、常聊什么，熟悉你的观众和提词板会参考。",
             Self::Facts => "长期成立的约定和事实。",
-            Self::Audiences => "记住的熟客，之后的场次会再出现。",
-            Self::Recaps => "每场直播结束时自动写入；演练不写。",
+            Self::Audiences => "记住的 Agent 观众，之后的练习会再出现。不记录真实观众。",
+            Self::Recaps => "每场直播结束时写入时长和聊过的话题；练习不写。",
         }
     }
 
@@ -88,7 +88,7 @@ pub fn view(ui: Ui, layer: Layer) -> AnyView {
         Layer::Audiences => entries(
             ui,
             "观众画像",
-            "还没有熟客。直播时在时间线里点弹幕旁的“记为熟客”添加。",
+            "还没有熟客。练习时点弹幕旁的“记为熟客”添加。",
             audiences,
             None,
         )
@@ -105,6 +105,8 @@ pub fn view(ui: Ui, layer: Layer) -> AnyView {
 }
 
 fn layers(ui: Ui, shown: Layer) -> impl IntoView {
+    // 没有旧版留下的待确认内容时，不显示那一栏。
+    let waiting = move || ui.quarantined.with(|records| !records.is_empty());
     let chips: Vec<_> = Layer::ALL
         .into_iter()
         .map(|layer| {
@@ -117,6 +119,7 @@ fn layers(ui: Ui, shown: Layer) -> impl IntoView {
                     };
                 })
                 .on_activate(move || ui.send(Msg::Open(Page::Manage(Place::Memory(layer)))))
+                .visible(move || layer != Layer::Waiting || shown == layer || waiting())
         })
         .collect();
     wrapping(SpacingStep::Xs).children(chips)

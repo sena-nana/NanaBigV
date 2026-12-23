@@ -1,22 +1,20 @@
-//! NaNaBigV 直播互动引擎。
+//! NaNaBigV 的直播逻辑，不依赖界面。
 //!
-//! 主链路：主播语音 / Echo-Live → [`context`] 滑动窗口 → [`planner`] 编排 →
-//! [`prompt`] 批量生成（或 [`local`] 本地兜底）→ [`safety`] 闸门 → 候选审核或
-//! 自动投递 → 记录与 [`memory`] 写回。状态机在 [`engine`]，由调用方提供时间和
-//! 异步结果，因此全部可以单测。
+//! 练习：主播说话 → [`transcript`] 文字稿 → [`audience`] Agent 观众决定反应 →
+//! [`safety`] 闸门 → 按节奏出现；结束后由 [`analysis`] 对照文字稿给出建议。
+//! 直播：主播说话和 [`bilibili`] 真实弹幕 → [`prompter`] 提词板。
+//! 状态机在 [`engine`]，由调用方提供时间和异步结果，因此全部可以单测。
 
+pub mod analysis;
+pub mod audience;
+pub mod bilibili;
 pub mod clock;
 pub mod config;
-pub mod context;
-pub mod demo;
 pub mod echo_live;
 pub mod engine;
-mod local;
 pub mod memory;
-pub mod planner;
-pub mod prompt;
+pub mod prompter;
 pub mod provider;
-mod rng;
 pub mod safety;
 pub mod storage;
-pub mod timeline;
+pub mod transcript;

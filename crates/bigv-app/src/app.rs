@@ -12,18 +12,27 @@ use nana_ui::{
     ApplicationState, ApplicationWindow, NanaApplication, RoutedInput, RuntimeProgramContext,
     RuntimeProgramUpdate,
 };
-use nana_ui_platform::WindowId;
 use nana_ui_platform::host::WindowCommand;
+use nana_ui_platform::{WindowEvent, WindowGeometry, WindowId};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(500);
+/// 正常窗口的最小尺寸，也用于 `main` 里的初始设置。
+pub const MINIMUM: (f64, f64) = (720.0, 600.0);
+/// 只有提词板的窄窗。
+const COMPACT: (f64, f64) = (360.0, 420.0);
+const COMPACT_MINIMUM: (f64, f64) = (320.0, 240.0);
 
 pub struct App {
     model: Model,
     view: Option<(Ui, Keys)>,
     wake_at: Option<Instant>,
+    /// 已经应用到窗口的状态：(置顶, 窄窗)。
+    window: (bool, bool),
+    /// 正常窗口最近的位置和大小，退出窄窗时恢复。
+    normal: Option<WindowGeometry>,
 }
 
 impl App {
@@ -40,7 +49,59 @@ impl App {
         if let Err(error) = window.document.context_mut().flush_reactive() {
             eprintln!("界面更新失败：{error}");
         }
-        RuntimeProgramUpdate::redraw(id)
+        RuntimeProgramUpdate {
+            window_commands: self.window_commands(id),
+            ..RuntimeProgramUpdate::redraw(id)
+        }
+    }
+
+    /// 让窗口与设置一致需要的命令。
+    fn window_commands(&mut self, id: WindowId) -> Vec<WindowCommand> {
+        let wanted = (self.model.settings().always_on_top, self.model.compact());
+        let current = std::mem::replace(&mut self.window, wanted);
+        let mut commands = Vec::new();
+        if wanted.0 != current.0 {
+            commands.push(WindowCommand::SetAlwaysOnTop {
+                id,
+                always_on_top: wanted.0,
+            });
+        }
+        let limits = |minimum, maximum| WindowCommand::SetSizeLimits {
+            id,
+            minimum: Some(minimum),
+            maximum,
+        };
+        match (current.1, wanted.1) {
+            (false, true) => commands.extend([
+                WindowCommand::SetMaximized {
+                    id,
+                    maximized: false,
+                },
+                // 先用上限把窗口收窄，再放开，之后可以自由拖动大小。
+                limits(COMPACT_MINIMUM, Some(COMPACT)),
+                limits(COMPACT_MINIMUM, None),
+            ]),
+            (true, false) => {
+                commands.push(limits(MINIMUM, None));
+                if let Some(geometry) = &self.normal {
+                    if let Some(position) = geometry.logical_position {
+                        commands.push(WindowCommand::SetBounds {
+                            id,
+                            position,
+                            size: geometry.logical_size,
+                        });
+                    }
+                    if geometry.maximized {
+                        commands.push(WindowCommand::SetMaximized {
+                            id,
+                            maximized: true,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        commands
     }
 
     fn schedule(&mut self) {
@@ -64,6 +125,8 @@ impl ApplicationState for App {
             model: Model::load(Storage::new(paths.data()), send, now_ms()),
             view: None,
             wake_at: None,
+            window: (false, false),
+            normal: None,
         })
     }
 
@@ -92,6 +155,29 @@ impl ApplicationState for App {
     ) -> RuntimeProgramUpdate {
         self.model.handle(message, now_ms());
         self.refresh(windows, context.window_id())
+    }
+
+    fn window_event(
+        &mut self,
+        event: &WindowEvent,
+        _: &RuntimeProgramContext<Msg>,
+    ) -> RuntimeProgramUpdate {
+        match event {
+            WindowEvent::Ready { id, geometry } => {
+                self.normal = Some(*geometry);
+                RuntimeProgramUpdate {
+                    window_commands: self.window_commands(*id),
+                    ..RuntimeProgramUpdate::default()
+                }
+            }
+            WindowEvent::Resized { geometry, .. } | WindowEvent::Moved { geometry, .. } => {
+                if !self.window.1 {
+                    self.normal = Some(*geometry);
+                }
+                RuntimeProgramUpdate::default()
+            }
+            _ => RuntimeProgramUpdate::default(),
+        }
     }
 
     fn input_event(
