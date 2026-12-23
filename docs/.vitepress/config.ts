@@ -6,7 +6,7 @@ const base = process.env.GITHUB_ACTIONS && isProjectPages ? `/${repository}/` : 
 
 export default defineConfig({
   title: "NaNaBigV",
-  description: "AI audience atmosphere and livestream control assistant for a single local room.",
+  description: "本地单直播间的模拟观众互动与直播控场助手。",
   base,
   vite: {
     build: {
@@ -28,6 +28,7 @@ export default defineConfig({
           { text: "架构文档", link: "/architecture" },
           { text: "开发 TODO", link: "/todo" },
           { text: "开发启动", link: "/guide/development" },
+          { text: "2026-12 整体检查", link: "/review-2026-12" },
         ],
       },
     ],

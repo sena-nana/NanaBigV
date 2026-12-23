@@ -1,0 +1,99 @@
+{
+  "memory": {
+    "hostProfile": {
+      "streamerName": "主播：青栀",
+      "personaSummary": "反应快",
+      "languageStyle": "快语速",
+      "streamTraits": [
+        "接梗"
+      ],
+      "stableTopics": [
+        "玩法点评"
+      ],
+      "tabooTopics": [],
+      "updatedAt": "今天 19:58",
+      "memories": [
+        {
+          "id": "host-memory-1",
+          "layer": "host_profile",
+          "summary": "示例设定",
+          "confidence": "高置信",
+          "updatedAt": "昨天",
+          "quarantined": false
+        }
+      ]
+    },
+    "longTermFacts": [
+      {
+        "id": "mem-write-1",
+        "layer": "long_term_fact",
+        "summary": "主播每周五固定联动",
+        "confidence": "高置信",
+        "updatedAt": "昨天",
+        "quarantined": false
+      },
+      {
+        "id": "fact-a-li-chain",
+        "layer": "long_term_fact",
+        "summary": "示例事实",
+        "confidence": "高置信",
+        "updatedAt": "昨天",
+        "audienceId": "a-li",
+        "quarantined": false
+      }
+    ],
+    "audienceProfiles": [
+      {
+        "id": "a-li",
+        "name": "阿黎",
+        "tagLine": "高活跃",
+        "summary": "偏吐槽型熟客",
+        "roleTags": [
+          "接梗快"
+        ],
+        "activityLevel": "high",
+        "activityLabel": "高活跃",
+        "spendingTier": "medium",
+        "spendingLabel": "中消费",
+        "relationship": "core",
+        "relationshipLabel": "核心熟客",
+        "appearanceFrequency": "几乎每场",
+        "languageStyle": "短句吐槽",
+        "preferences": [
+          {
+            "label": "互动偏好",
+            "detail": "喜欢自嘲",
+            "strength": "强"
+          }
+        ],
+        "memories": [
+          {
+            "id": "profile-a-li-humor",
+            "layer": "audience_profile",
+            "summary": "示例画像",
+            "confidence": "高置信",
+            "updatedAt": "昨天",
+            "audienceId": "a-li",
+            "quarantined": false
+          }
+        ],
+        "recentBehaviors": []
+      }
+    ],
+    "sessionRecaps": [
+      {
+        "id": "session-1",
+        "dateLabel": "06-17",
+        "title": "示例场次",
+        "rhythmLabel": "",
+        "summary": "示例",
+        "peakMoment": "",
+        "memoryWrites": 3,
+        "memories": []
+      }
+    ],
+    "highlights": [],
+    "suggestions": [],
+    "writeRecords": []
+  }
+}

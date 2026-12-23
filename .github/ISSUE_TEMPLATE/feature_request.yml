@@ -14,7 +14,7 @@ body:
     attributes:
       label: 要做什么
       description: 用一两句话写清楚这张 todo 要完成的结果。
-      placeholder: 例如：给模板增加一个可复用的设置页分组组件。
+      placeholder: 例如：把麦克风语音转成主播语音文本。
     validations:
       required: true
   - type: textarea
@@ -44,7 +44,7 @@ body:
       description: 选择最主要的影响区域。
       options:
         - 桌面端界面
-        - Tauri / Rust 后端
+        - 直播逻辑（bigv-core）
         - 构建 / 发布
         - 文档 / 工作流
         - 测试

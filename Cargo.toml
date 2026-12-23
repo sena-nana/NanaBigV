@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/bigv-core", "crates/bigv-speech", "crates/bigv-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# NanaUI 以固定提交引入；升级时同时更新 rev 与 Cargo.lock，并重新验证界面。
+# lockfile 必须随 rev 对齐：winit 等预发布依赖的更高版本不兼容。
+nana-ui = { git = "https://github.com/sena-nana/NanaUI", rev = "53663d437741aefc1a90eae309bdc828d6a4fe68" }
+nana-app-icon = { git = "https://github.com/sena-nana/NanaUI", rev = "53663d437741aefc1a90eae309bdc828d6a4fe68" }
+nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI", rev = "53663d437741aefc1a90eae309bdc828d6a4fe68" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

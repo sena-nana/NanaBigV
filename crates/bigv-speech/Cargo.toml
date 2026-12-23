@@ -1,0 +1,23 @@
+[package]
+name = "bigv-speech"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NaNaBigV 主播语音：麦克风采集、断句与本地识别，不依赖界面和直播逻辑"
+
+[lib]
+doctest = false
+
+[dependencies]
+bzip2 = "0.6"
+cpal = "0.18"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+
+# Windows 上预编译的静态库用静态 CRT，与 Rust 默认的动态 CRT 冲突，因此用动态库。
+[target.'cfg(windows)'.dependencies]
+sherpa-onnx = { version = "=2.0.3", default-features = false, features = ["shared"] }
+
+[target.'cfg(not(windows))'.dependencies]
+sherpa-onnx = { version = "=2.0.3", default-features = false, features = ["static"] }

@@ -1,0 +1,149 @@
+{
+  "liveAssistConfig": {
+    "currentPlanId": "plan-chat",
+    "plans": [
+      {
+        "id": "plan-chat",
+        "streamType": "杂谈",
+        "title": "晚间杂谈",
+        "theme": "",
+        "bannedTopics": [
+          "隐私推测"
+        ],
+        "focusTopics": [],
+        "hostState": "想轻松播",
+        "audienceGroupIds": [
+          "group-support",
+          "group-passerby"
+        ],
+        "topicCardIds": [
+          "topic-a"
+        ],
+        "outputMode": "manual_review",
+        "updatedAt": "默认方案"
+      }
+    ],
+    "audienceGroups": [
+      {
+        "id": "group-support",
+        "name": "捧哏组",
+        "color": "#3b82f6",
+        "enabled": true,
+        "useCase": "接话",
+        "frequency": 48,
+        "averageLength": "短句",
+        "questionRate": 35,
+        "praiseRate": 55,
+        "memeRate": 28,
+        "roastRate": 8,
+        "topicRate": 24,
+        "silenceTriggerRate": 50,
+        "languageStyles": [
+          "弹幕腔"
+        ],
+        "boundaryRules": [
+          "禁止攻击主播"
+        ],
+        "memoryScope": "room_memes"
+      },
+      {
+        "id": "group-passerby",
+        "name": "路人组",
+        "color": "#3b82f6",
+        "enabled": false,
+        "useCase": "接话",
+        "frequency": 48,
+        "averageLength": "短句",
+        "questionRate": 35,
+        "praiseRate": 55,
+        "memeRate": 28,
+        "roastRate": 8,
+        "topicRate": 24,
+        "silenceTriggerRate": 50,
+        "languageStyles": [
+          "弹幕腔"
+        ],
+        "boundaryRules": [
+          "禁止攻击主播"
+        ],
+        "memoryScope": "room_memes"
+      }
+    ],
+    "topicCards": [
+      {
+        "id": "topic-a",
+        "title": "开场",
+        "stage": "opening",
+        "recommendedDanmaku": [
+          "今天播什么？"
+        ],
+        "hostTalkingPoint": "说安排",
+        "unsuitableContent": [],
+        "enabled": true
+      }
+    ],
+    "outline": {
+      "opening": "",
+      "mainContent": "",
+      "interactionPoints": [],
+      "closing": "",
+      "forbiddenDetours": []
+    },
+    "memeLibrary": {
+      "roomMemes": [],
+      "catchphrases": [],
+      "fanNames": [],
+      "disabledMemes": [],
+      "recentMemes": [
+        "新梗"
+      ],
+      "expiredMemes": [
+        "过期梗"
+      ]
+    },
+    "safety": {
+      "outputMode": "manual_review",
+      "requireManualConfirmation": true,
+      "basicRules": [
+        {
+          "id": "no_host_attack",
+          "label": "禁止攻击主播",
+          "enabled": false
+        }
+      ],
+      "qualityFilters": [],
+      "maxGeneratedPerMinute": 8,
+      "maxConsecutivePerTopic": 3
+    },
+    "generationRecords": [
+      {
+        "id": "record-default-1",
+        "happenedAt": "20:41:13",
+        "content": "刚刚这个地方可以展开讲讲？",
+        "audienceGroupId": "group-support",
+        "audienceGroupName": "捧哏组",
+        "triggerReason": "主播语音",
+        "status": "adopted",
+        "riskTags": [
+          "低风险"
+        ],
+        "similarity": 12,
+        "userFeedback": "已采用"
+      },
+      {
+        "id": "record-real",
+        "happenedAt": "20:41:13",
+        "content": "刚刚这个地方可以展开讲讲？",
+        "audienceGroupId": "group-support",
+        "audienceGroupName": "捧哏组",
+        "triggerReason": "主播语音",
+        "status": "adopted",
+        "riskTags": [
+          "低风险"
+        ],
+        "similarity": 12,
+        "userFeedback": "已采用"
+      }
+    ]
+  }
+}
