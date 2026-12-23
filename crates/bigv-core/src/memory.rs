@@ -337,6 +337,10 @@ impl MemoryStoreSnapshot {
                 });
                 if !known {
                     (Rejected, "观众画像写回的目标不存在。")
+                } else if self.write_records.iter().any(|record| {
+                    record.audience_id == input.audience_id && record.summary == summary
+                }) {
+                    (Rejected, "同一位观众已有相同内容，不再重复确认。")
                 } else if input.evidence.is_empty() {
                     (Rejected, "观众画像写回必须保留证据。")
                 } else if !clean || input.confidence < 0.55 {
@@ -450,6 +454,17 @@ mod tests {
         memory.resolve_quarantined(&id, true);
         memory.resolve_quarantined(&id, true);
         assert_eq!(memory.audience_profiles[0].memories.len(), 1);
+
+        let audience_id = Some(memory.audience_profiles[0].id.clone());
+        let again = memory.write(
+            MemoryWrite {
+                audience_id,
+                pollution_risks: vec!["单场归纳".into()],
+                ..write(MemoryLayer::AudienceProfile)
+            },
+            "12-24 20:10:00",
+        );
+        assert_eq!(again, MemoryWriteStatus::Rejected);
     }
 
     #[test]

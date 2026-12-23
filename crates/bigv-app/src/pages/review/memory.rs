@@ -193,7 +193,7 @@ fn host_profile(ui: Ui) -> impl IntoView {
             ),
             tall(
                 "不想被问到",
-                "要求模型避开",
+                "命中即拦截",
                 words(&profile.taboo_topics, "回车添加", set!(taboo_topics)),
             ),
         ],

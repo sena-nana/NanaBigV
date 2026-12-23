@@ -30,8 +30,13 @@ const DELIVERY_GAP_MS: u64 = 2_500;
 const VOICE_PRIORITY_MS: u64 = 60_000;
 const GENERATION_TIMEOUT_MS: u64 = 40_000;
 const RATE_WINDOW_MS: u64 = 60_000;
-/// 熟客在一场里同类互动达到这个次数，才归纳成画像候选。
+/// 熟客在一场里上屏达到这个条数，才整理成画像候选。
 const PROFILE_OBSERVATIONS: usize = 3;
+/// 画像候选里引用几句原话，每句最多多少字。
+const PROFILE_QUOTES: usize = 3;
+const PROFILE_QUOTE_CHARS: usize = 40;
+/// 记住本场多少条被人工忽略的内容，避免再次生成。
+const MAX_DISMISSED: usize = 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -110,8 +115,8 @@ struct Tally {
     ignored: usize,
     blocked: usize,
     topics: Vec<String>,
-    /// (熟客 id, 名字, 互动类型) → 次数。
-    regulars: HashMap<(String, String, &'static str), usize>,
+    /// 熟客 id → 本场上屏的话，新的在后。
+    regulars: HashMap<String, Vec<String>>,
 }
 
 struct Round {
@@ -141,6 +146,8 @@ pub struct LiveEngine {
     outbox: VecDeque<Candidate>,
     suggestions: VecDeque<Candidate>,
     screen: Vec<ScreenItem>,
+    /// 本场被人工忽略的内容，新的在前。
+    dismissed: VecDeque<String>,
 
     round: Option<Round>,
     queued_trigger: Option<Trigger>,
@@ -188,6 +195,7 @@ impl LiveEngine {
             outbox: VecDeque::new(),
             suggestions: VecDeque::new(),
             screen: Vec::new(),
+            dismissed: VecDeque::new(),
             round: None,
             queued_trigger: None,
             last_round_at: 0,
@@ -347,6 +355,7 @@ impl LiveEngine {
         self.tally = Tally::default();
         self.screen.clear();
         self.suggestions.clear();
+        self.dismissed.clear();
         self.produced_at.clear();
         self.topic_id = None;
         self.topic_streak = 0;
@@ -402,15 +411,22 @@ impl LiveEngine {
         let mut regulars: Vec<_> = tally
             .regulars
             .into_iter()
-            .filter(|(_, count)| *count >= PROFILE_OBSERVATIONS)
+            .filter(|(_, lines)| lines.len() >= PROFILE_OBSERVATIONS)
             .collect();
         regulars.sort();
-        for ((audience_id, name, reaction), count) in regulars {
+        for (audience_id, lines) in regulars {
+            let quotes: String = lines[lines.len() - PROFILE_QUOTES..]
+                .iter()
+                .map(|line| {
+                    let line: String = line.chars().take(PROFILE_QUOTE_CHARS).collect();
+                    format!("「{line}」")
+                })
+                .collect();
             self.memory.write(
                 MemoryWrite {
                     layer: MemoryLayer::AudienceProfile,
-                    summary: format!("{name} 常以{reaction}的方式互动。"),
-                    evidence: vec![format!("{label} 场次中 {count} 次")],
+                    summary: format!("之前说过{quotes}"),
+                    evidence: vec![format!("{label} 场次上屏 {} 条", lines.len())],
                     confidence: 0.6,
                     stability: MemoryStability::Repeated,
                     pollution_risks: vec!["单场归纳".into()],
@@ -593,6 +609,7 @@ impl LiveEngine {
                 intents: &intents,
                 topic: topic.as_ref(),
                 recent: self.recent_output().collect(),
+                dismissed: self.dismissed.iter().map(String::as_str).collect(),
                 trigger: trigger.label(),
             }),
         });
@@ -647,7 +664,7 @@ impl LiveEngine {
             .topic_id
             .as_ref()
             .and_then(|id| self.config.topic_cards.iter().find(|topic| &topic.id == id));
-        let mut used: Vec<String> = self.recent_output().map(String::from).collect();
+        let mut used: Vec<String> = self.settled_output().map(String::from).collect();
         round
             .intents
             .iter()
@@ -682,7 +699,13 @@ impl LiveEngine {
             amount,
         } in items
         {
-            let review = safety::review(&content, intent.kind, &self.config, self.recent_output());
+            let review = safety::review(
+                &content,
+                intent.kind,
+                &self.config,
+                &self.memory.host_profile,
+                self.settled_output(),
+            );
             let candidate = Candidate {
                 id: self.allocate_id(),
                 kind: intent.kind,
@@ -764,6 +787,12 @@ impl LiveEngine {
                     .take(30)
                     .map(|item| item.content.as_str()),
             )
+    }
+
+    /// 不该再出现的文字：近期已有的，加上被人工忽略的。
+    fn settled_output(&self) -> impl Iterator<Item = &str> {
+        self.recent_output()
+            .chain(self.dismissed.iter().map(String::as_str))
     }
 
     // ---- 话题 ----
@@ -859,7 +888,7 @@ impl LiveEngine {
         if text.is_empty() {
             return Err("内容不能为空".into());
         }
-        if let Some(reason) = safety::violated_rule(text, &self.config) {
+        if let Some(reason) = safety::violated_rule(text, &self.config, &self.memory.host_profile) {
             return Err(format!("未上屏：{reason}"));
         }
         let Some(mut candidate) = self.take_pending(id) else {
@@ -880,7 +909,9 @@ impl LiveEngine {
     }
 
     pub fn ignore(&mut self, id: u64) {
-        if self.take_pending(id).is_some() {
+        if let Some(candidate) = self.take_pending(id) {
+            self.dismissed.push_front(candidate.content);
+            self.dismissed.truncate(MAX_DISMISSED);
             self.set_status(id, RecordStatus::Ignored, "人工忽略");
         }
     }
@@ -899,15 +930,11 @@ impl LiveEngine {
         self.tally.delivered += 1;
         let demo = self.session.is_some_and(|session| session.demo);
         if candidate.remembered {
-            *self
-                .tally
+            self.tally
                 .regulars
-                .entry((
-                    candidate.audience_id,
-                    candidate.audience_name.clone(),
-                    candidate.reaction.label(),
-                ))
-                .or_default() += 1;
+                .entry(candidate.audience_id)
+                .or_default()
+                .push(candidate.content.clone());
         }
         self.screen.push(ScreenItem {
             id: candidate.id,
@@ -1335,10 +1362,8 @@ mod tests {
         assert!(engine.remember_audience(id, T0 + 2).is_some());
         assert!(engine.remember_audience(id, T0 + 3).is_none());
         let audience = engine.memory().audience_profiles[0].clone();
-        engine
-            .tally
-            .regulars
-            .insert((audience.id, audience.name, "提问"), PROFILE_OBSERVATIONS);
+        let lines = ["第一句", "第二句", "第三句", "第四句"].map(String::from);
+        engine.tally.regulars.insert(audience.id, lines.into());
 
         engine.end(T0 + 600_000);
 
@@ -1350,13 +1375,75 @@ mod tests {
                 .contains("时长 10:00")
         );
         assert!(engine.memory().audience_profiles[0].memories.is_empty());
-        assert!(
-            engine
-                .memory()
-                .write_records
-                .iter()
-                .any(|record| record.status == MemoryWriteStatus::Quarantined)
+        let guess = &engine.memory().write_records[0];
+        assert_eq!(guess.status, MemoryWriteStatus::Quarantined);
+        assert_eq!(guess.summary, "之前说过「第二句」「第三句」「第四句」");
+    }
+
+    #[test]
+    fn regulars_are_remembered_by_what_reached_the_screen() {
+        let mut engine = engine(true);
+        engine.update_memory(|memory| {
+            memory.remember_audience("小满", "接梗", "12-23 20:00:00");
+        });
+        let id = engine.memory().audience_profiles[0].id.clone();
+        for step in 0..30 {
+            let now = T0 + step * 60_000;
+            let job = engine.submit_voice("关键时刻", now).unwrap();
+            engine.finish_generation(job.id, reply(&job, |i| format!("{step}{i}")), now + 1);
+            for candidate in engine.pending().to_vec() {
+                engine.adopt(candidate.id, now + 2);
+            }
+        }
+        let said: Vec<_> = engine
+            .records()
+            .iter()
+            .filter(|record| record.audience_name == "小满")
+            .map(|record| record.content.clone())
+            .collect();
+        assert_eq!(engine.tally.regulars[&id].len(), said.len());
+        assert!(engine.tally.regulars[&id].contains(&said[0]));
+    }
+
+    #[test]
+    fn ignored_lines_do_not_come_back_this_session() {
+        let mut engine = engine(true);
+        let job = engine.submit_voice("你好", T0).unwrap();
+        engine.finish_generation(job.id, reply(&job, line), T0 + 100);
+        let ignored = engine.pending()[0].clone();
+        engine.ignore(ignored.id);
+
+        let job = engine.submit_voice("继续", T0 + 20_000).unwrap();
+        let prompt: Value = serde_json::from_str(&job.prompt).unwrap();
+        assert_eq!(prompt["dismissed"], json!([ignored.content]));
+        engine.finish_generation(job.id, reply(&job, line), T0 + 20_100);
+        assert_eq!(engine.blocked_count(), 1);
+        assert_ne!(
+            engine.pending().first().map(|c| &c.content),
+            Some(&ignored.content)
         );
+
+        // 只在本场有效。
+        engine.end(T0 + 30_000);
+        let job = engine.submit_voice("你好", T0 + 40_000).unwrap();
+        engine.finish_generation(job.id, reply(&job, line), T0 + 40_100);
+        assert_eq!(engine.pending()[0].content, ignored.content);
+    }
+
+    #[test]
+    fn host_taboos_are_blocked_like_banned_phrases() {
+        let mut engine = engine(true);
+        engine.update_memory(|memory| {
+            memory.host_profile.taboo_topics = vec!["前任".into(), " ".into()];
+        });
+        let job = engine.submit_voice("你好", T0).unwrap();
+        engine.finish_generation(job.id, reply(&job, |_| "讲讲你前任".into()), T0 + 100);
+        assert_eq!(engine.records()[0].status, RecordStatus::Blocked);
+
+        let job = engine.submit_voice("继续", T0 + 20_000).unwrap();
+        engine.finish_generation(job.id, reply(&job, line), T0 + 20_100);
+        let id = engine.pending()[0].id;
+        assert!(engine.rewrite(id, "你前任呢", T0 + 21_000).is_err());
     }
 
     #[test]

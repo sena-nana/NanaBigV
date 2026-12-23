@@ -72,6 +72,8 @@ fn session(ui: Ui) -> impl IntoView {
                 SemanticColorRole::Text,
             ),
             note(move || format!("安静 {} 秒", ui.silence.get())).visible(quiet),
+            note(move || format!("拦截 {}", ui.blocked.get()))
+                .visible(move || ui.session.get().is_some() && ui.blocked.get() > 0),
         ))
 }
 

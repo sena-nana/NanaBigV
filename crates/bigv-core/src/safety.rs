@@ -4,6 +4,7 @@
 //! 由模型先行规避。最终把关仍是人工审核。
 
 use crate::config::LiveAssistConfig;
+use crate::memory::HostProfile;
 use crate::planner::InteractionKind;
 use std::collections::HashSet;
 
@@ -25,9 +26,10 @@ pub fn review<'a>(
     text: &str,
     kind: InteractionKind,
     config: &LiveAssistConfig,
+    host: &HostProfile,
     recent: impl Iterator<Item = &'a str>,
 ) -> Review {
-    let mut blocked = violated_rule(text, config);
+    let mut blocked = violated_rule(text, config, host);
     let mut tags = Vec::new();
     if kind != InteractionKind::Danmaku {
         tags.push("模拟付费".to_string());
@@ -71,11 +73,22 @@ pub fn review<'a>(
     }
 }
 
+/// 不能出现的词：配置里的禁用词，加上主播“不想被问到”的话题。
+pub fn banned_phrases<'a>(config: &'a LiveAssistConfig, host: &'a HostProfile) -> Vec<&'a str> {
+    let mut banned = config.banned_phrases();
+    banned.extend(
+        host.taboo_topics
+            .iter()
+            .map(|topic| topic.trim())
+            .filter(|topic| !topic.is_empty()),
+    );
+    banned
+}
+
 /// 只检查安全规则和禁用词；操作者改写后的内容用它，不再管质量。
-pub fn violated_rule(text: &str, config: &LiveAssistConfig) -> Option<String> {
+pub fn violated_rule(text: &str, config: &LiveAssistConfig, host: &HostProfile) -> Option<String> {
     let lowered = text.to_lowercase();
-    if let Some(phrase) = config
-        .banned_phrases()
+    if let Some(phrase) = banned_phrases(config, host)
         .into_iter()
         .find(|phrase| lowered.contains(&phrase.to_lowercase()))
     {
@@ -236,6 +249,7 @@ mod tests {
             text,
             InteractionKind::Danmaku,
             &default_config(),
+            &HostProfile::default(),
             recent.iter().copied(),
         )
     }
@@ -265,11 +279,12 @@ mod tests {
             ("no_purchase_pressure", "大家快上舰"),
         ] {
             let mut config = default_config();
-            assert!(violated_rule(text, &config).is_some(), "{rule}");
+            let host = HostProfile::default();
+            assert!(violated_rule(text, &config, &host).is_some(), "{rule}");
             for toggle in &mut config.safety.basic_rules {
                 toggle.enabled = toggle.id != rule;
             }
-            assert_eq!(violated_rule(text, &config), None, "{rule}");
+            assert_eq!(violated_rule(text, &config, &host), None, "{rule}");
         }
     }
 
@@ -278,7 +293,7 @@ mod tests {
         let mut config = default_config();
         config.plans[0].banned_topics = vec!["前公司".into()];
         assert_eq!(
-            violated_rule("聊聊前公司吧", &config),
+            violated_rule("聊聊前公司吧", &config, &HostProfile::default()),
             Some("包含禁用词「前公司」".into())
         );
     }
@@ -316,6 +331,7 @@ mod tests {
             "荧光棒 x1",
             InteractionKind::Gift,
             &default_config(),
+            &HostProfile::default(),
             [].into_iter(),
         );
         assert_eq!(result.blocked, None);

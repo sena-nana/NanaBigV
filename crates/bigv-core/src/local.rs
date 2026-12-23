@@ -137,7 +137,13 @@ mod tests {
                     on_topic: false,
                 };
                 let line = content(&intent, None, &mut Rng::new(&seed.to_string()));
-                let result = review(&line, intent.kind, &config, [].into_iter());
+                let result = review(
+                    &line,
+                    intent.kind,
+                    &config,
+                    &Default::default(),
+                    [].into_iter(),
+                );
                 assert_eq!(result.blocked, None, "{line}");
             }
         }

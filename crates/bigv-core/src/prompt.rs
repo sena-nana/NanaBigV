@@ -5,6 +5,7 @@ use crate::context::{ContextEvent, ContextSourceKind};
 use crate::local;
 use crate::memory::MemoryStoreSnapshot;
 use crate::planner::Intent;
+use crate::safety;
 use serde_json::{Value, json};
 
 const CONTEXT_LINES: usize = 6;
@@ -19,6 +20,8 @@ pub struct PromptInput<'a> {
     pub topic: Option<&'a TopicCard>,
     /// 最近上屏或待审的内容，避免重复。
     pub recent: Vec<&'a str>,
+    /// 操作者忽略过的内容，新的在前。
+    pub dismissed: Vec<&'a str>,
     pub trigger: String,
 }
 
@@ -26,7 +29,6 @@ pub fn build(input: &PromptInput) -> String {
     let config = input.config;
     let plan = config.current_plan();
     let memory = input.memory;
-    let safety = &config.safety;
     let host = &memory.host_profile;
     let scoped = |scope| {
         input
@@ -78,9 +80,8 @@ pub fn build(input: &PromptInput) -> String {
         );
     }
 
-    let mut banned = config.banned_phrases();
-    banned.extend(host.taboo_topics.iter().map(String::as_str));
-    let rules: Vec<_> = safety
+    let rules: Vec<_> = config
+        .safety
         .basic_rules
         .iter()
         .filter(|rule| rule.enabled)
@@ -96,9 +97,10 @@ pub fn build(input: &PromptInput) -> String {
             "不得新增观众；每位观众只能使用自己 knows 范围内的 knowledge，以及长期互动事实",
             "onTopic 为 true 的围绕 topic，其余回应 context",
             "不要与 recentOutput 重复或近似",
+            "dismissed 是操作者否决过的内容，不要再写同样或类似的",
         ],
         "rules": rules,
-        "bannedPhrases": banned,
+        "bannedPhrases": safety::banned_phrases(config, host),
         "stream": {
             "类型": plan.stream_type,
             "标题": plan.title,
@@ -118,6 +120,7 @@ pub fn build(input: &PromptInput) -> String {
         "trigger": input.trigger,
         "context": context,
         "recentOutput": input.recent.iter().take(RECENT_OUTPUT).collect::<Vec<_>>(),
+        "dismissed": input.dismissed.iter().take(RECENT_OUTPUT).collect::<Vec<_>>(),
         "intents": input.intents.iter().map(|intent| json!({
             "audienceId": intent.audience_id,
             "type": intent.kind,
@@ -220,6 +223,7 @@ mod tests {
             intents,
             topic: config.topic_cards.first(),
             recent: vec!["刚说过的话"],
+            dismissed: vec![],
             trigger: "主播语音".into(),
         })
     }
