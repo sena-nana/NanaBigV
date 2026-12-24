@@ -18,7 +18,7 @@ const MAX_POINTS: usize = 12;
 const MAX_GOALS: usize = 3;
 
 pub const SYSTEM: &str = "你是直播教练，帮助主播改进讲故事和引导话题的方法。对照文字稿和观众反应，\
-只说有依据的具体建议，不打分，不评价主播本人。文字稿来自语音识别，可能有错字，不要挑错字。只返回一个 JSON 对象，顶层直接是 output 里的各个字段，一个都不能少，不要输出解释。";
+只说有依据的具体建议，不打分，不评价主播本人。文字稿来自语音识别，可能有错字，不要挑错字。只返回一个 JSON 对象，顶层直接是 output 里的各个字段，一个都不能少；output 里写的是各字段的说明，换成实际内容，不要照抄。不要输出解释。";
 
 /// 一次练习：文字稿、观众投入程度的变化，以及分析。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -124,6 +124,10 @@ impl Practice {
     }
 }
 
+/// 字段说明。小模型会把它们原样抄回来，解析时据此丢弃。
+const COMMENT: &str = "哪里好或哪里可以更好，以及观众当时的反应说明了什么";
+const GOAL: &str = "下次最值得改的 1 到 3 件事，每条一句话，具体可做";
+
 /// 返回提示词，以及文字稿是否因为太长而省略了中间一段。
 pub fn prompt(practice: &Practice, previous_goals: &[String]) -> (String, bool) {
     let (transcript, truncated) = shorten(&practice.lines);
@@ -151,10 +155,10 @@ pub fn prompt(practice: &Practice, previous_goals: &[String]) -> (String, bool) 
                 "line": "主播原话的行号，数字",
                 "quote": "从这一行里逐字摘出的一段，不超过 40 字",
                 "reaction": "当时观众反应的行号，没有则为 null",
-                "comment": "哪里好或哪里可以更好，以及观众当时的反应说明了什么",
+                "comment": COMMENT,
                 "rewrite": "换个讲法的示例，用主播的口吻直接写出来；good 为 true 时留空",
             }],
-            "goals": ["下次最值得改的 1 到 3 件事，每条一句话，具体可做"],
+            "goals": [GOAL],
             "progress": [{"goal": "照抄 previousGoals 里的一条", "change": "better | same | unclear", "note": "依据"}],
         },
         "constraints": [
@@ -223,7 +227,7 @@ pub fn parse(
         .into_iter()
         .flatten()
         .filter_map(|goal| goal.as_str().map(str::trim))
-        .filter(|goal| !goal.is_empty())
+        .filter(|goal| !goal.is_empty() && *goal != GOAL)
         .take(MAX_GOALS)
         .map(String::from)
         .collect();
@@ -254,7 +258,7 @@ fn check(point: &Value, lines: &[Line]) -> Option<Point> {
     let quote = text(&point["quote"]);
     let needle = normalize(&quote);
     let comment = text(&point["comment"]);
-    if needle.is_empty() || comment.is_empty() {
+    if needle.is_empty() || comment.is_empty() || comment == COMMENT {
         return None;
     }
     let said = |line: &&Line| line.source.is_host() && normalize(&line.text).contains(&needle);
@@ -373,6 +377,15 @@ mod tests {
         let raw = r#"{"points":[{"area":"story","quote":"没说过的话","comment":"x"}]}"#;
         assert!(parse(raw, &practice.lines, &[], false).is_err());
         assert!(parse("{}", &practice.lines, &[], false).is_err());
+        let quote = &practice.lines[0].text;
+        let copied = json!({
+            "points": [{"area": "story", "quote": quote, "comment": COMMENT}],
+            "goals": [GOAL],
+        });
+        assert!(
+            parse(&copied.to_string(), &practice.lines, &[], false).is_err(),
+            "照抄说明不算分析"
+        );
     }
 
     #[test]

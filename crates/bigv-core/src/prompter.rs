@@ -22,7 +22,7 @@ const MIN_SHOWN_MS: u64 = 8_000;
 const REQUEST_TIMEOUT_MS: u64 = 45_000;
 
 pub const SYSTEM: &str = "你是主播的提词员。看观众刚才的反应、主播正在讲的内容和准备好的话题库，\
-告诉主播接下来可以怎么接。话要短、口语、能直接说出口。只返回一个 JSON 对象，顶层直接是 output 里的各个字段，一个都不能少，不要输出解释。";
+告诉主播接下来可以怎么接。话要短、口语、能直接说出口。只返回一个 JSON 对象，顶层直接是 output 里的各个字段，一个都不能少；output 里写的是各字段的说明，换成实际内容，不要照抄。不要输出解释。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectionKind {

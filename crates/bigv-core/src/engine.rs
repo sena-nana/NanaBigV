@@ -21,8 +21,10 @@ const MAX_ROUND_GAP_MS: u64 = 60_000;
 /// 两条弹幕之间至少隔这么久，读得过来。
 const DELIVERY_GAP_MS: u64 = 1_200;
 const MINUTE_MS: u64 = 60_000;
-/// 新弹幕与最近多少条比较是否重复。
-const RECENT_REACTIONS: usize = 20;
+/// 新弹幕与最近多少行比较是否重复。
+const RECENT_REACTIONS: usize = 30;
+/// 主播这么长的话被照着念，算复读。
+const ECHO_CHARS: usize = 8;
 /// 直播的文字稿只供提词参考，不落盘。
 const LIVE_LINES: usize = 400;
 /// 断句要等主播停顿这么久才成立，记录说完的时间时扣掉。
@@ -589,7 +591,10 @@ impl LiveEngine {
                 .lines()
                 .iter()
                 .rev()
-                .filter(|line| line.source == Source::Audience)
+                // 也不能复读主播；太短的话碰巧一样是正常的，例如互相问好。
+                .filter(|line| {
+                    line.source == Source::Audience || line.text.chars().count() >= ECHO_CHARS
+                })
                 .take(RECENT_REACTIONS)
                 .map(|line| line.text.as_str())
                 .chain(
@@ -861,6 +866,7 @@ mod tests {
             &[
                 ("v1", "后来呢", 0),
                 ("v2", "我也干过这事", 0),
+                ("v4", "昨天我把钥匙忘在家里了", 0),
                 ("v3", "哈哈", 6),
             ],
         );
@@ -871,7 +877,7 @@ mod tests {
         engine.tick(T0 + 10 * S);
         assert_eq!(heard(&engine).len(), 2);
         engine.tick(T0 + 14 * S);
-        assert_eq!(heard(&engine).len(), 3);
+        assert_eq!(heard(&engine).len(), 3, "复读主播的那条不出现");
 
         let next = only_job(&mut engine);
         assert!(next.prompt.contains("找了物业") && next.prompt.contains("听着呢"));
