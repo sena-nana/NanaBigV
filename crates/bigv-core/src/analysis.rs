@@ -18,7 +18,7 @@ const MAX_POINTS: usize = 12;
 const MAX_GOALS: usize = 3;
 
 pub const SYSTEM: &str = "你是直播教练，帮助主播改进讲故事和引导话题的方法。对照文字稿和观众反应，\
-只说有依据的具体建议，不打分，不评价主播本人。文字稿来自语音识别，可能有错字，不要挑错字。只返回 JSON，不要输出解释。";
+只说有依据的具体建议，不打分，不评价主播本人。文字稿来自语音识别，可能有错字，不要挑错字。只返回一个 JSON 对象，顶层直接是 output 里的各个字段，一个都不能少，不要输出解释。";
 
 /// 一次练习：文字稿、观众投入程度的变化，以及分析。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

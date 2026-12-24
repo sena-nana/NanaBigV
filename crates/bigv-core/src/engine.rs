@@ -812,9 +812,9 @@ mod tests {
     }
 
     /// 一轮反应：每条是 (观众, 内容, 延迟秒数)。
-    fn round(interest: u8, messages: &[(&str, &str, u64)]) -> Result<String, String> {
+    fn round(change: i8, messages: &[(&str, &str, u64)]) -> Result<String, String> {
         let members: Vec<_> = (1..=9)
-            .map(|index| serde_json::json!({"id": format!("v{index}"), "interest": interest, "note": "听着呢"}))
+            .map(|index| serde_json::json!({"id": format!("v{index}"), "change": change, "note": "听着呢"}))
             .collect();
         let messages: Vec<_> = messages
             .iter()
@@ -857,7 +857,7 @@ mod tests {
         say(&mut engine, "然后我就去找了物业", T0 + 7 * S);
         assert!(engine.take_jobs().is_empty());
         let reply = round(
-            70,
+            20,
             &[
                 ("v1", "后来呢", 0),
                 ("v2", "我也干过这事", 0),
@@ -883,7 +883,7 @@ mod tests {
         let mut engine = practising();
         say(&mut engine, "嗯，就是，那个，怎么说呢", T0 + 5 * S);
         let job = only_job(&mut engine);
-        engine.finish(job.id, round(20, &[]), T0 + 7 * S);
+        engine.finish(job.id, round(-20, &[]), T0 + 7 * S);
         engine.tick(T0 + 30 * S);
         assert!(heard(&engine).is_empty());
         assert!(engine.audience_error().is_none(), "沉默不是错误");
@@ -903,10 +903,10 @@ mod tests {
         engine.tick(T0 + 18 * S);
         let again = only_job(&mut engine);
         assert!(
-            again.prompt.contains(r#""newLines":[1]"#),
+            again.prompt.contains(r#""newLines":["听得到吗"]"#),
             "没听到的内容要补听"
         );
-        engine.finish(again.id, round(50, &[]), T0 + 19 * S);
+        engine.finish(again.id, round(0, &[]), T0 + 19 * S);
         assert_eq!(engine.audience_error(), None);
     }
 
@@ -918,7 +918,7 @@ mod tests {
         engine.tick(T0 + 45 * S);
         let job = only_job(&mut engine);
         assert!(job.prompt.contains(r#""silenceSeconds":45"#));
-        engine.finish(job.id, round(30, &[]), T0 + 46 * S);
+        engine.finish(job.id, round(-20, &[]), T0 + 46 * S);
         engine.tick(T0 + 60 * S);
         assert!(engine.take_jobs().is_empty());
         engine.set_speaking(true, T0 + 80 * S);
@@ -937,7 +937,7 @@ mod tests {
         say(&mut engine, "开播了", T0);
         let job = only_job(&mut engine);
         let reply = round(
-            50,
+            0,
             &[
                 ("v1", "主播你好蠢", 0),
                 ("v2", "来了来了", 0),
@@ -948,7 +948,7 @@ mod tests {
         assert_eq!(heard(&engine), ["来了来了"], "先按上限取两条，再去掉违规的");
         say(&mut engine, "今天聊搬家", T0 + 10 * S);
         let job = only_job(&mut engine);
-        engine.finish(job.id, round(50, &[("v1", "搬哪去了", 0)]), T0 + 11 * S);
+        engine.finish(job.id, round(0, &[("v1", "搬哪去了", 0)]), T0 + 11 * S);
         say(&mut engine, "搬到了隔壁", T0 + 20 * S);
         assert!(engine.take_jobs().is_empty(), "这一分钟已经够了");
         engine.tick(T0 + 62 * S);
@@ -961,7 +961,7 @@ mod tests {
         say(&mut engine, "先说到这", T0 + 5 * S);
         let job = only_job(&mut engine);
         engine.set_paused(true, T0 + 6 * S);
-        engine.finish(job.id, round(50, &[("v1", "迟到的弹幕", 0)]), T0 + 7 * S);
+        engine.finish(job.id, round(0, &[("v1", "迟到的弹幕", 0)]), T0 + 7 * S);
         say(&mut engine, "暂停时说的话", T0 + 8 * S);
         engine.tick(T0 + 200 * S);
         assert_eq!(engine.lines().len(), 1);

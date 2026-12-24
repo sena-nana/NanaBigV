@@ -19,10 +19,12 @@ const RECENT_CHARS: usize = 4_000;
 const NOTE_CHARS: usize = 120;
 const MAX_DELAY_SECONDS: u64 = 12;
 const START_INTEREST: u8 = 50;
+/// 一轮里投入程度最多变多少。
+const MAX_CHANGE: f64 = 20.0;
 
 pub const SYSTEM: &str = "你同时扮演一个直播间里的所有观众，帮助主播练习。每位观众都是独立的人，\
 只根据自己听到的内容真实反应：感兴趣才追问，没听懂才问，觉得有趣才接梗；无聊、拖沓或没有新内容时就走神、不说话，\
-或者把话题岔开。不要为了鼓励主播而捧场。只返回符合要求的 JSON，不要输出解释。";
+或者把话题岔开。不要为了鼓励主播而捧场。只返回一个 JSON 对象，顶层直接是 output 里的各个字段，一个都不能少，不要输出解释。";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Member {
@@ -179,16 +181,20 @@ pub fn prompt(input: &RoundInput) -> String {
         .transcript
         .after(input.heard)
         .filter(|line| line.source.is_host())
-        .map(|line| line.id)
+        .map(|line| line.text.as_str())
         .collect();
 
     json!({
-        "task": "观众刚听到 newLines 里的内容（为空表示主播一直没说话）。先更新每位观众的投入程度和印象，再决定此刻谁会发弹幕。",
+        "task": "观众刚听到 newLines 里的内容（为空表示主播一直没说话）。先判断这段话听起来怎么样，再写谁的投入程度变了，最后决定此刻谁会发弹幕。",
         "output": {
-            "members": [{"id": "v1", "interest": "0-100，此刻的投入程度", "note": "这位观众记住了什么、现在怎么想，不超过 60 字"}],
-            "messages": [{"id": "v1", "type": "danmaku", "text": "弹幕内容", "delay": "几秒后发出，0-12", "price": "仅礼物和 SC：人民币元"}],
+            "heard": "newLines 有没有新内容，是吸引人还是平淡、拖沓，不超过 30 字",
+            "members": [{"id": "members 里的 id", "change": "投入程度的增减，-20 到 20 的整数", "note": "这个人自己记住的具体内容和想法，不超过 30 字"}],
+            "messages": [{"id": "说话的是谁", "type": "danmaku", "text": "观众打字发出的原话", "delay": "几秒后发出，0-12", "price": "仅礼物和 SC：人民币元"}],
         },
         "constraints": [
+            "members 只写这一轮有变化的观众，没变的不写。每个人性格不同，增减和 note 也不同",
+            "有悬念、细节、转折或正好是他关心的事，change 为正；没有新内容、绕圈子、重复或跑题，change 为负",
+            "text 像真人随手打的字，紧扣刚听到的具体内容，例如“啊？那你怎么进去的”“笑死”“哪个小区这么离谱”“没听懂，谁锁的门”。不写“需要补充细节”这类对直播的点评，不照抄 note，不重复已经发过的弹幕",
             "messages 可以是空数组。内容平淡、铺垫太长、重复，或者主播话没说完时，多数观众不说话",
             "只有投入程度高的观众才会追问细节；投入程度低的观众会沉默、走神，偶尔直说没意思或换个话题",
             "没听懂、前后矛盾或漏了关键信息时，会有人直接问",
@@ -263,8 +269,10 @@ pub fn apply(
         else {
             continue;
         };
-        if let Some(interest) = number(&update["interest"]) {
-            member.interest = interest.clamp(0.0, 100.0) as u8;
+        // 只收增减：让模型写绝对值时，它容易照抄上一轮的数字。
+        if let Some(change) = number(&update["change"]) {
+            let change = change.clamp(-MAX_CHANGE, MAX_CHANGE);
+            member.interest = (f64::from(member.interest) + change).clamp(0.0, 100.0) as u8;
         }
         if let Some(note) = update["note"].as_str() {
             member.note = note.trim().chars().take(NOTE_CHARS).collect();
@@ -332,9 +340,12 @@ pub(crate) fn parse_object(raw: &str) -> Result<Value, String> {
         .or_else(|| raw.strip_prefix("```"))
         .and_then(|inner| inner.strip_suffix("```"))
         .map_or(raw, str::trim);
-    let value: Value =
+    let mut value: Value =
         serde_json::from_str(inner).map_err(|error| format!("模型返回的不是合法 JSON：{error}"))?;
-    if value.is_object() {
+    // 有的模型会把提示词里 output 这一层也抄回来。
+    if value["output"].is_object() {
+        Ok(value["output"].take())
+    } else if value.is_object() {
         Ok(value)
     } else {
         Err("模型返回的不是 JSON 对象".into())
@@ -475,13 +486,14 @@ mod tests {
     #[test]
     fn staying_silent_is_a_valid_reaction() {
         let mut cast = cast(&default_config(), &empty_memory(), 0);
-        let raw = r#"{"members":[{"id":"v1","interest":12,"note":"一直在铺垫"},{"id":"v99","interest":1}],"messages":[]}"#;
+        let raw = r#"{"members":[{"id":"v1","change":-12,"note":"一直在铺垫"},{"id":"v99","change":-1},{"id":"v3","change":"-90"}],"messages":[]}"#;
         assert_eq!(apply(raw, &mut cast, Channels::default(), 4), Ok(vec![]));
         assert_eq!(
             (cast[0].interest, cast[0].note.as_str()),
-            (12, "一直在铺垫")
+            (START_INTEREST - 12, "一直在铺垫")
         );
         assert_eq!(cast[1].interest, START_INTEREST);
+        assert_eq!(cast[2].interest, START_INTEREST - 20, "一轮不会骤变");
         assert!(average_interest(&cast) < START_INTEREST);
     }
 
@@ -501,6 +513,11 @@ mod tests {
     #[test]
     fn unusable_results_are_errors_not_silence() {
         let mut cast = cast(&default_config(), &empty_memory(), 0);
+        let wrapped = r#"{"output":{"messages":[{"id":"v1","text":"在"}]}}"#;
+        assert_eq!(
+            apply(wrapped, &mut cast, Channels::default(), 4).map(|it| it.len()),
+            Ok(1)
+        );
         for raw in ["不是 JSON", "[]", r#"{"items":[]}"#] {
             assert!(
                 apply(raw, &mut cast, Channels::default(), 4).is_err(),
