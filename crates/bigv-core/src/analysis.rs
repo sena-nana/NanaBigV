@@ -2,7 +2,7 @@
 //!
 //! 引用在本地核对，文字稿里找不到的建议不保留。
 
-use crate::audience::parse_object;
+use crate::audience::{number, parse_object};
 use crate::clock::duration_label;
 use crate::transcript::{Line, Source, long_pauses};
 use serde::{Deserialize, Serialize};
@@ -221,6 +221,8 @@ pub fn parse(
     };
     for point in points.iter().take(MAX_POINTS) {
         match check(point, lines) {
+            // 换汤不换药的评语只留第一条。
+            Some(point) if analysis.points.iter().any(|it| it.comment == point.comment) => {}
             Some(point) => analysis.points.push(point),
             None => analysis.dropped += 1,
         }
@@ -265,13 +267,13 @@ fn check(point: &Value, lines: &[Line]) -> Option<Point> {
         return None;
     }
     let said = |line: &&Line| line.source.is_host() && normalize(&line.text).contains(&needle);
-    let claimed = point["line"].as_u64();
+    let claimed = number(&point["line"]).map(|line| line as u64);
     let line = lines
         .iter()
         .filter(|line| Some(line.id) == claimed)
         .find(said)
         .or_else(|| lines.iter().find(said))?;
-    let reaction = point["reaction"].as_u64().filter(|id| {
+    let reaction = number(&point["reaction"]).map(|id| id as u64).filter(|id| {
         lines
             .iter()
             .any(|line| line.id == *id && line.source == Source::Audience)
@@ -357,7 +359,8 @@ mod tests {
             {"area":"audience","good":false,"line":1,"quote":"这个等会再说,我们先看看天气","reaction":2,"comment":"观众在追问","rewrite":"后来啊，我爬窗了"},
             {"area":"story","line":1,"quote":"我爬了三层楼","comment":"编造的"},
             {"area":"story","line":2,"quote":"后来怎么进去的","comment":"这是观众说的"},
-            {"area":"opening","good":true,"line":1,"quote":"我昨天出门忘带钥匙","reaction":3,"comment":"有悬念","rewrite":"不该保留"}
+            {"area":"opening","good":true,"line":"1","quote":"我昨天出门忘带钥匙","reaction":3,"comment":"有悬念","rewrite":"不该保留"},
+            {"area":"story","line":1,"quote":"忘带钥匙","comment":"有悬念"}
         ],"goals":["接住追问","","二","三","四"],"progress":[{"goal":"早点进正题","change":"better","note":"直接开讲"},{"goal":"没有这条","change":"same"}]}"#;
         let practice = practice();
         let analysis = parse(raw, &practice.lines, &["早点进正题".into()], false).unwrap();

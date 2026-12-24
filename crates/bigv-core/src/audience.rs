@@ -331,7 +331,7 @@ pub fn average_interest(cast: &[Member]) -> u8 {
 }
 
 /// 数字，或写成字符串的数字。
-fn number(value: &Value) -> Option<f64> {
+pub(crate) fn number(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str()?.trim().parse().ok())

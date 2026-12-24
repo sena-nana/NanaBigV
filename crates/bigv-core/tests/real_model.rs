@@ -8,6 +8,7 @@
 use bigv_core::config::default_config;
 use bigv_core::engine::{Job, LiveEngine, Mode};
 use bigv_core::memory::empty_memory;
+use bigv_core::prompter::DirectionKind;
 use bigv_core::provider::{ProviderConfig, generate_json};
 use bigv_core::transcript::{InteractionKind, Reaction, Source};
 use std::time::{Duration, Instant};
@@ -193,5 +194,10 @@ fn the_prompter_follows_the_audience_and_the_story() {
         now,
     );
     check(&mut engine, "有人提问", 12);
+    assert_eq!(
+        engine.prompter().board.directions[0].kind,
+        DirectionKind::Reply,
+        "有人提问时先回应"
+    );
     check(&mut engine, "冷场", 40);
 }
