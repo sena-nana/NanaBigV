@@ -2,6 +2,7 @@
 
 use crate::model::{Msg, Removal};
 use crate::navigation::Page;
+use crate::update::UpdateStatus;
 use crate::voice::{Microphone, VoiceModel, VoiceStatus};
 use bigv_core::analysis::Practice;
 use bigv_core::bilibili::Credentials;
@@ -89,6 +90,11 @@ pub struct Ui {
     pub provider: Signal<ProviderConfig>,
     pub probe: Signal<Task<String>>,
     pub models: Signal<Task<Vec<String>>>,
+    /// 手动试看一次画面的结果。
+    pub glance: Signal<Task<String>>,
+    /// 场次中最近一次看画面：概括，或失败原因。
+    pub screen: Signal<Result<Option<String>, String>>,
+    pub update: Signal<UpdateStatus>,
     pub echo: Signal<EchoStatus>,
     pub credentials: Signal<Credentials>,
     pub bilibili: Signal<BilibiliStatus>,
@@ -126,6 +132,9 @@ impl Ui {
             provider: signal(ProviderConfig::default()),
             probe: signal(Task::Idle),
             models: signal(Task::Idle),
+            glance: signal(Task::Idle),
+            screen: signal(Ok(None)),
+            update: signal(UpdateStatus::Unknown),
             echo: signal(EchoStatus::Off),
             credentials: signal(Credentials::default()),
             bilibili: signal(BilibiliStatus::Off),

@@ -9,6 +9,7 @@ description = "NaNaBigV 直播逻辑：Agent 观众、练后分析、提词板�
 doctest = false
 
 [dependencies]
+base64 = "0.22"
 brotli-decompressor = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
@@ -20,3 +21,5 @@ serde_json = "1"
 sha2 = "0.11"
 tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }

@@ -395,6 +395,7 @@ mod tests {
             Place::Safety,
             Place::Bilibili,
             Place::EchoLive,
+            Place::Vision,
             Place::Window,
             Place::General,
         ]

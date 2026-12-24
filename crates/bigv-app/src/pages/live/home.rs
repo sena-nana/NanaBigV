@@ -1,9 +1,10 @@
 //! 还没开始时：选方案，然后练习或直播。
 
-use super::centered;
+use super::{centered, guide};
 use crate::model::Msg;
 use crate::navigation::{Page, Place};
 use crate::ui::Ui;
+use crate::update::UpdateStatus;
 use crate::voice::VoiceModel;
 use crate::widgets::{
     action, body, col, grid, note, plate, press, row_of, scroll, section, styled, wrapping,
@@ -13,9 +14,9 @@ use nana_ui::ButtonKind;
 use nana_ui::core::Icon;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
-    ChipElExt, EachExt, IntoView, WhenExt, button, chip, computed, dynamic, widget,
+    ChipElExt, EachExt, IntoView, WhenExt, button, callout, chip, computed, dynamic, widget,
 };
-use nana_ui::runtime::{IconGlyph, LengthSpec, SemanticColorRole, Stack};
+use nana_ui::runtime::{IconGlyph, LengthSpec, SemanticColorRole, Stack, StatusTone};
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 use std::sync::Arc;
 
@@ -28,12 +29,32 @@ pub fn view(ui: Ui) -> impl IntoView {
                 .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl),
         )
         .children((
+            update(ui),
+            (move || guide::needed(ui)).then_show(move || guide::view(ui)),
             plans(ui),
             grid(280.0).children((practice(ui), live(ui))),
             voice(ui),
             latest(ui),
         )),
     ))
+}
+
+/// 有新版本时提醒一句，细节在设置里。
+fn update(ui: Ui) -> impl IntoView {
+    dynamic(ui.update, move |update| {
+        let text = match update {
+            UpdateStatus::Available(release) => format!("有新版本 {}。", release.version),
+            UpdateStatus::Ready(_) => "新版本已经下载好。".to_string(),
+            _ => return ().into_any(),
+        };
+        callout(icons::DOWNLOAD, StatusTone::Info, text)
+            .trailing(press(
+                button("去更新").kind(ButtonKind::Text),
+                ui,
+                || Msg::Open(Page::Manage(Place::General)),
+            ))
+            .into_any()
+    })
 }
 
 fn plans(ui: Ui) -> impl IntoView {
@@ -161,7 +182,9 @@ fn live(ui: Ui) -> impl IntoView {
 
 /// 没有语音识别也能用，只是要打字。
 fn voice(ui: Ui) -> impl IntoView {
-    (move || ui.voice.with(|voice| voice.model != VoiceModel::Ready)).then_show(move || {
+    let missing =
+        move || !guide::needed(ui) && ui.voice.with(|voice| voice.model != VoiceModel::Ready);
+    missing.then_show(move || {
         row_of(SpacingStep::Md).children((
             note("还没有安装语音识别，现在只能打字输入你说的话。").flex_shrink(Some(1.0)),
             press(action("安装语音识别"), ui, || {

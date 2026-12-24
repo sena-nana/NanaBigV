@@ -2,9 +2,12 @@
 
 use crate::hotkeys::{Hotkey, SUPPORTED};
 use crate::model::Msg;
+use crate::screen;
 use crate::ui::{BilibiliStatus, EchoStatus, Task, Ui};
+use crate::update::UpdateStatus;
 use crate::widgets::{action, choices, line_input, note, page, press, row_of, setting, toggle};
 use bigv_core::config::{Appearance, LiveAssistConfig, Toggle};
+use bigv_core::vault;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as icons;
 use nana_ui::runtime::view::{
@@ -16,6 +19,13 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
 use std::sync::Arc;
+
+/// 密钥存在哪里。
+const KEPT: &str = if vault::SUPPORTED {
+    "存在系统凭据库，只发给上面的地址"
+} else {
+    "明文存在数据目录，只发给上面的地址"
+};
 
 pub fn model(ui: Ui) -> AnyView {
     form(
@@ -50,7 +60,11 @@ pub fn echo_live(ui: Ui) -> AnyView {
 }
 
 pub fn general(ui: Ui) -> AnyView {
-    form("外观与数据", "主题和本机数据。", application(ui))
+    form(
+        "外观与数据",
+        "主题、本机数据和更新。",
+        (application(ui), updates(ui)),
+    )
 }
 
 pub fn bilibili(ui: Ui) -> AnyView {
@@ -58,6 +72,14 @@ pub fn bilibili(ui: Ui) -> AnyView {
         "B 站直播间",
         "直播时读取弹幕、礼物、SC 和舰长，只读，不代发。弹幕不保存，昵称只显示在这里，不发给模型。",
         live_room(ui),
+    )
+}
+
+pub fn vision(ui: Ui) -> AnyView {
+    form(
+        "视觉上下文",
+        "练习和直播时，每 45 秒左右截一次主屏幕，让模型概括成一句话，给观众和提词板当背景。",
+        sight(ui),
     )
 }
 
@@ -139,7 +161,7 @@ fn provider(ui: Ui) -> impl IntoView {
             ),
             setting(
                 "密钥",
-                "保存在本机，只发给上面的地址",
+                KEPT,
                 widget(TextInput::new("").secure(true))
                     .label(Some(Arc::from("密钥")))
                     .model(key)
@@ -408,6 +430,129 @@ fn application(ui: Ui) -> impl IntoView {
     )
 }
 
+fn updates(ui: Ui) -> impl IntoView {
+    let playing = move || ui.session.get().is_some();
+    // 有新版本时，能不能由应用自己安装。
+    let found = move || {
+        ui.update.with(|update| match update {
+            UpdateStatus::Available(release) => Some(release.installable()),
+            _ => None,
+        })
+    };
+    let ready = move || {
+        ui.update
+            .with(|update| matches!(update, UpdateStatus::Ready(_)))
+    };
+    let busy = move || {
+        ui.update.with(|update| {
+            matches!(
+                update,
+                UpdateStatus::Checking | UpdateStatus::Downloading(_)
+            )
+        })
+    };
+    settings_group(
+        Some("更新".into()),
+        vec![toggle(
+            "启动时检查新版本",
+            "只向 GitHub 查询版本号，不会自动下载",
+            move || ui.settings.with(|settings| settings.check_updates),
+            move |on| ui.edit_settings(move |settings| settings.check_updates = on),
+        )],
+    )
+    .footer(
+        row_of(SpacingStep::Md).children((
+            press(button("下载更新").kind(ButtonKind::Primary), ui, || {
+                Msg::DownloadUpdate
+            })
+            .visible(move || found() == Some(true)),
+            press(
+                button("打开下载页").kind(ButtonKind::Primary),
+                ui,
+                || Msg::OpenReleasePage,
+            )
+            .visible(move || found() == Some(false)),
+            press(
+                button("退出并安装")
+                    .kind(ButtonKind::Primary)
+                    .disabled(playing),
+                ui,
+                || Msg::InstallUpdate,
+            )
+            .visible(ready),
+            press(action("检查更新").loading(busy), ui, || {
+                Msg::CheckUpdate
+            })
+            .visible(move || found().is_none() && !ready()),
+            note(move || match ui.update.get() {
+                UpdateStatus::Unknown => String::new(),
+                UpdateStatus::Checking => "正在检查…".into(),
+                UpdateStatus::Latest => "已经是最新版本。".into(),
+                UpdateStatus::Available(release) => format!("有新版本 {}。", release.version),
+                UpdateStatus::Downloading(percent) => format!("正在下载，{percent}%"),
+                UpdateStatus::Ready(_) if playing() => "已经下载好，结束本场后可以安装。".into(),
+                UpdateStatus::Ready(_) => "已经下载好，装完会自动重新打开。".into(),
+                UpdateStatus::Failed(error) => error,
+            }),
+        )),
+    )
+}
+
+fn sight(ui: Ui) -> impl IntoView {
+    if !screen::SUPPORTED {
+        return note("只支持 Windows。").into_any();
+    }
+    let model = ui
+        .provider
+        .with_untracked(|provider| provider.vision_model.clone());
+    settings_group(
+        None,
+        vec![
+            toggle(
+                "定时看一眼屏幕",
+                "整个主屏幕会发给模型服务，包括开着的聊天和邮件；截图不保存",
+                move || ui.settings.with(|settings| settings.screen_context),
+                move |on| ui.edit_settings(move |settings| settings.screen_context = on),
+            ),
+            setting(
+                "看画面的模型",
+                "需要支持图片；留空就用“模型”页里的那个",
+                line_input(model, "", move |text| {
+                    ui.edit_provider(|provider| provider.vision_model = text);
+                }),
+            ),
+        ],
+    )
+    .footer(
+        row_of(SpacingStep::Md).children((
+            press(
+                action("现在试一次")
+                    .disabled(move || !ui.model_ready.get())
+                    .loading(move || ui.glance.get() == Task::Running),
+                ui,
+                || Msg::TryVision,
+            ),
+            note(move || match (ui.glance.get(), ui.screen.get()) {
+                (Task::Running, _) => "正在看…".to_string(),
+                (Task::Done(summary), _) if summary.is_empty() => {
+                    "模型认为画面里没有值得说的。".into()
+                }
+                (Task::Done(summary), _) => format!("看到：{summary}"),
+                (Task::Idle, Ok(Some(summary))) => format!("刚才看到：{summary}"),
+                _ => String::new(),
+            }),
+            callout(icons::ALERT_TRIANGLE, StatusTone::Danger, move || {
+                match (ui.glance.get(), ui.screen.get()) {
+                    (Task::Failed(error), _) | (Task::Idle, Err(error)) => error,
+                    _ => String::new(),
+                }
+            })
+            .quiet(),
+        )),
+    )
+    .into_any()
+}
+
 fn secret(
     label: &'static str,
     initial: String,
@@ -433,14 +578,18 @@ fn live_room(ui: Ui) -> impl IntoView {
         vec![
             setting(
                 "Access Key ID",
-                "在 B 站直播开放平台申请，保存在本机",
+                "在 B 站直播开放平台申请",
                 line_input(credentials.access_key_id, "", move |text| {
                     ui.edit_credentials(|credentials| credentials.access_key_id = text);
                 }),
             ),
             setting(
                 "Access Key Secret",
-                "只用来签名，不会发出去",
+                if vault::SUPPORTED {
+                    "存在系统凭据库，只用来签名，不会发出去"
+                } else {
+                    "明文存在数据目录，只用来签名，不会发出去"
+                },
                 secret(
                     "Access Key Secret",
                     credentials.access_key_secret,

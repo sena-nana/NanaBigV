@@ -238,6 +238,12 @@ pub struct AppSettings {
     pub always_on_top: bool,
     /// 其他窗口在前面时也响应快捷键。
     pub global_hotkeys: bool,
+    /// 定时截取主屏幕，交给模型概括成视觉上下文。
+    pub screen_context: bool,
+    /// 启动时检查新版本。
+    pub check_updates: bool,
+    /// 不再显示首次使用引导。
+    pub guide_dismissed: bool,
 }
 
 impl Default for AppSettings {
@@ -251,6 +257,9 @@ impl Default for AppSettings {
             prompter_in_practice: false,
             always_on_top: false,
             global_hotkeys: false,
+            screen_context: false,
+            check_updates: true,
+            guide_dismissed: false,
         }
     }
 }

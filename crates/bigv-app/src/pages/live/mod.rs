@@ -3,6 +3,7 @@
 mod bar;
 mod board;
 mod composer;
+mod guide;
 mod home;
 mod notices;
 mod stream;

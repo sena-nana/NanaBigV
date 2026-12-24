@@ -52,6 +52,16 @@ jobs:
         with:
           ref: ${{ steps.release_ref.outputs.ref || github.ref }}
 
+      # 应用内更新按版本号判断新旧，两边必须一致。
+      - name: Check version
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(\d+\.\d+\.\d+)"').Groups[1].Value
+          if ("v$version" -ne "${{ steps.release_ref.outputs.tag }}") {
+            throw "标签 ${{ steps.release_ref.outputs.tag }} 与 Cargo.toml 里的版本 $version 不一致"
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -74,6 +84,17 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p bigv-app
 
+      # 有的 runner 镜像不带 NSIS。
+      - name: Find NSIS
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          if (-not (Test-Path "$nsis\makensis.exe")) {
+            choco install nsis -y --no-progress
+            if (-not (Test-Path "$nsis\makensis.exe")) { throw "找不到 makensis" }
+          }
+          $nsis >> $env:GITHUB_PATH
+
       # 语音识别库是动态库，必须和 exe 放在同一目录。
       - name: Package
         shell: pwsh
@@ -82,10 +103,12 @@ jobs:
             if (-not (Test-Path "target/release/$dll")) { throw "缺少 $dll" }
           }
           Compress-Archive -Path target/release/nanabigv.exe, target/release/*.dll -DestinationPath nanabigv-windows-x64.zip
+          makensis /V2 "/DVERSION=$env:VERSION" "/DSOURCE=$pwd\target\release" "/DOUTPUT=$pwd\NaNaBigV-$env:VERSION-setup.exe" packaging/installer.nsi
+          if ($LASTEXITCODE) { throw "安装包构建失败" }
 
       - name: Create draft release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release_ref.outputs.tag }}
-        run: gh release create $env:TAG nanabigv-windows-x64.zip --draft --generate-notes --target (git rev-parse HEAD) --title "NaNaBigV $env:TAG"
+        run: gh release create $env:TAG "NaNaBigV-$env:VERSION-setup.exe" nanabigv-windows-x64.zip --draft --generate-notes --target (git rev-parse HEAD) --title "NaNaBigV $env:TAG"

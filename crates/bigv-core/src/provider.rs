@@ -1,3 +1,4 @@
+use base64::{Engine, prelude::BASE64_STANDARD as BASE64};
 use reqwest::{StatusCode, Url, blocking::Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,6 +13,9 @@ pub struct ProviderConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// 看画面用的模型；留空就用 `model`。
+    #[serde(default)]
+    pub vision_model: String,
 }
 
 impl Default for ProviderConfig {
@@ -20,6 +24,7 @@ impl Default for ProviderConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             model: String::new(),
+            vision_model: String::new(),
         }
     }
 }
@@ -50,6 +55,7 @@ impl ProviderConfig {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: self.api_key.trim().to_string(),
             model: self.model.trim().to_string(),
+            vision_model: self.vision_model.trim().to_string(),
         };
 
         if require_api_key && normalized.api_key.is_empty() {
@@ -65,6 +71,14 @@ impl ProviderConfig {
     /// 配置齐全、可以发起生成请求。
     pub fn is_ready(&self) -> bool {
         self.normalized(true, true).is_ok()
+    }
+
+    /// 看画面时使用的配置。
+    fn for_vision(mut self) -> Self {
+        if !self.vision_model.trim().is_empty() {
+            self.model = std::mem::take(&mut self.vision_model);
+        }
+        self
     }
 
     fn endpoint_url(&self) -> String {
@@ -254,7 +268,7 @@ impl ProviderJsonGenerationResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderMessage {
     role: String,
-    content: String,
+    content: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,23 +306,23 @@ impl ProviderClient {
             messages: vec![
                 ProviderMessage {
                     role: "system".to_string(),
-                    content: "You are a connectivity probe. Reply with JSON only.".to_string(),
+                    content: "You are a connectivity probe. Reply with JSON only.".into(),
                 },
                 ProviderMessage {
                     role: "user".to_string(),
-                    content: "Return exactly this JSON object: {\"status\":\"ok\"}".to_string(),
+                    content: "Return exactly this JSON object: {\"status\":\"ok\"}".into(),
                 },
             ],
             response_format: ProviderResponseFormat::JsonObject,
         }
     }
 
-    fn build_json_generation_request(&self, system: &str, prompt: String) -> ProviderRequest {
+    fn build_json_generation_request(&self, system: &str, prompt: Value) -> ProviderRequest {
         ProviderRequest {
             messages: vec![
                 ProviderMessage {
                     role: "system".to_string(),
-                    content: system.to_string(),
+                    content: system.into(),
                 },
                 ProviderMessage {
                     role: "user".to_string(),
@@ -398,8 +412,8 @@ impl ProviderClient {
         }
     }
 
-    fn generate_json(&self, system: &str, prompt: String) -> ProviderJsonGenerationResult {
-        if prompt.trim().is_empty() {
+    fn generate_json(&self, system: &str, prompt: Value) -> ProviderJsonGenerationResult {
+        if prompt.as_str().is_some_and(|text| text.trim().is_empty()) {
             return ProviderJsonGenerationResult::failure(ProviderError::invalid_config(
                 "生成提示词不能为空",
                 None,
@@ -567,7 +581,26 @@ pub fn generate_json(
     timeout: Duration,
 ) -> ProviderJsonGenerationResult {
     match ProviderClient::from_config(config, true, timeout) {
-        Ok(client) => client.generate_json(system, prompt),
+        Ok(client) => client.generate_json(system, prompt.into()),
+        Err(error) => ProviderJsonGenerationResult::failure(error),
+    }
+}
+
+/// 附一张 JPEG 图片；使用看画面的模型。
+pub fn describe_image(
+    config: ProviderConfig,
+    system: &str,
+    prompt: &str,
+    jpeg: &[u8],
+    timeout: Duration,
+) -> ProviderJsonGenerationResult {
+    let url = format!("data:image/jpeg;base64,{}", BASE64.encode(jpeg));
+    let content = json!([
+        { "type": "text", "text": prompt },
+        { "type": "image_url", "image_url": { "url": url } },
+    ]);
+    match ProviderClient::from_config(config.for_vision(), true, timeout) {
+        Ok(client) => client.generate_json(system, content),
         Err(error) => ProviderJsonGenerationResult::failure(error),
     }
 }
@@ -592,6 +625,7 @@ mod tests {
                 base_url: "https://api.openai.com/v1".to_string(),
                 api_key: String::new(),
                 model: String::new(),
+                vision_model: String::new(),
             }
         );
     }
@@ -643,7 +677,7 @@ mod tests {
     fn json_generation_request_uses_json_mode_and_user_prompt() {
         let client = ProviderClient::new(sample_config()).unwrap();
         let body = client.build_request_body(
-            &client.build_json_generation_request("只返回 JSON", "{\"items\":[]}".to_string()),
+            &client.build_json_generation_request("只返回 JSON", "{\"items\":[]}".into()),
         );
 
         assert_eq!(body["model"], json!("gpt-4.1-mini"));
@@ -738,5 +772,50 @@ mod tests {
         });
 
         assert_eq!(extract_chat_content(&response).unwrap(), "{\"items\":[]}");
+    }
+
+    #[test]
+    fn an_image_goes_to_the_vision_model() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    size = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            let answer = r#"{"choices":[{"message":{"content":"{}"}}]}"#;
+            write!(
+                reader.into_inner(),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        });
+        let config = ProviderConfig {
+            base_url,
+            vision_model: "sees".into(),
+            ..sample_config()
+        };
+        let result = describe_image(config, "系统", "看图", b"abc", DEFAULT_TIMEOUT);
+        assert!(result.ok, "{:?}", result.error);
+        let body = server.join().unwrap();
+        assert_eq!(body["model"], "sees");
+        assert_eq!(
+            body["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,YWJj"
+        );
     }
 }

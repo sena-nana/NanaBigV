@@ -22,6 +22,7 @@ pub enum Place {
     Pacing,
     Safety,
     Bilibili,
+    Vision,
     EchoLive,
     Window,
     General,

@@ -2,7 +2,9 @@
 
 use crate::hotkeys::Hotkeys;
 use crate::navigation::{Page, Place};
+use crate::screen;
 use crate::ui::{BilibiliStatus, EchoStatus, Prompting, Sender, Task, Ui};
+use crate::update::{self, Release, UpdateStatus};
 use crate::voice::{Microphone, Report, VoiceInput};
 use bigv_core::bilibili::{BilibiliConnection, BilibiliEvent, Credentials};
 use bigv_core::clock::{date_time_label, duration_label, now_ms};
@@ -12,10 +14,13 @@ use bigv_core::engine::{Job, LiveEngine, Mode, Unsaved};
 use bigv_core::memory::{
     MemoryLayer, MemoryStability, MemoryStoreSnapshot, MemoryWrite, MemoryWriteStatus,
 };
-use bigv_core::provider::{self, ProviderConfig};
+use bigv_core::provider::{self, ProviderConfig, ProviderJsonGenerationResult};
 use bigv_core::storage::Storage;
 use bigv_core::transcript::Source;
+use bigv_core::vision;
+use std::path::PathBuf;
 use std::thread;
+use std::time::Duration;
 
 /// 编辑后停顿多久落盘。
 const SAVE_DELAY_MS: u64 = 600;
@@ -88,6 +93,20 @@ pub enum Msg {
         event: BilibiliEvent,
     },
 
+    /// 现在截一次屏，看模型能不能看懂。
+    TryVision,
+    VisionTried(Result<String, String>),
+
+    CheckUpdate,
+    UpdateChecked(Result<Option<Release>, String>),
+    DownloadUpdate,
+    /// 解压版自己去发布页下载。
+    OpenReleasePage,
+    UpdateProgress(u8),
+    UpdateDownloaded(Result<PathBuf, String>),
+    /// 退出并安装下载好的版本。
+    InstallUpdate,
+
     DismissProblem,
 }
 
@@ -133,6 +152,9 @@ pub struct Model {
     problems: Vec<String>,
     probe: Task<String>,
     models: Task<Vec<String>>,
+    glance: Task<String>,
+    update: UpdateStatus,
+    quitting: bool,
 
     echo: Option<EchoLiveConnection>,
     echo_id: u64,
@@ -175,6 +197,9 @@ impl Model {
             problems: loaded.problems,
             probe: Task::Idle,
             models: Task::Idle,
+            glance: Task::Idle,
+            update: UpdateStatus::Unknown,
+            quitting: false,
             echo: None,
             echo_id: 0,
             echo_status: EchoStatus::Off,
@@ -199,6 +224,11 @@ impl Model {
 
     pub fn settings(&self) -> &AppSettings {
         &self.settings
+    }
+
+    /// 更新已经就绪，应用应当退出。
+    pub fn quitting(&self) -> bool {
+        self.quitting
     }
 
     pub fn compact(&self) -> bool {
@@ -366,6 +396,69 @@ impl Model {
                 }
             }
 
+            Msg::TryVision => {
+                self.glance = Task::Running;
+                let (provider, send) = (self.provider.clone(), self.send.clone());
+                thread::spawn(move || {
+                    let raw = look(
+                        provider,
+                        vision::SYSTEM,
+                        vision::PROMPT,
+                        Duration::from_secs(40),
+                    );
+                    send(Msg::VisionTried(raw.and_then(|raw| vision::parse(&raw))));
+                });
+            }
+            Msg::VisionTried(result) => self.glance = result.into(),
+
+            Msg::CheckUpdate => {
+                if !matches!(
+                    self.update,
+                    UpdateStatus::Checking | UpdateStatus::Downloading(_) | UpdateStatus::Ready(_)
+                ) {
+                    self.update = UpdateStatus::Checking;
+                    let send = self.send.clone();
+                    thread::spawn(move || send(Msg::UpdateChecked(update::check())));
+                }
+            }
+            Msg::UpdateChecked(result) => {
+                self.update = match result {
+                    Ok(Some(release)) => UpdateStatus::Available(release),
+                    Ok(None) => UpdateStatus::Latest,
+                    Err(error) => UpdateStatus::Failed(error),
+                };
+            }
+            Msg::DownloadUpdate => self.download_update(),
+            Msg::OpenReleasePage => {
+                if let UpdateStatus::Available(release) = &self.update
+                    && let Err(error) = update::open_page(release)
+                {
+                    self.update = UpdateStatus::Failed(error);
+                }
+            }
+            Msg::UpdateProgress(percent) => {
+                if let UpdateStatus::Downloading(shown) = &mut self.update {
+                    *shown = percent;
+                }
+            }
+            Msg::UpdateDownloaded(result) => {
+                self.update = match result {
+                    Ok(installer) => UpdateStatus::Ready(installer),
+                    Err(error) => UpdateStatus::Failed(error),
+                };
+            }
+            Msg::InstallUpdate => {
+                // 进行中不打断；界面上按钮也不可用。
+                if let UpdateStatus::Ready(installer) = &self.update
+                    && self.engine.session().is_none()
+                {
+                    match update::install(installer) {
+                        Ok(()) => self.quitting = true,
+                        Err(error) => self.update = UpdateStatus::Failed(error),
+                    }
+                }
+            }
+
             Msg::DismissProblem => {
                 if !self.problems.is_empty() {
                     self.problems.remove(0);
@@ -379,16 +472,37 @@ impl Model {
 
     fn start(&mut self, mode: Mode, now: u64) {
         self.engine.start(mode, now);
+        self.glance = Task::Idle;
         self.page = Page::Live;
         if mode == Mode::Live && !self.bilibili_status.active() && self.credentials.is_ready() {
             self.connect_bilibili();
         }
     }
 
+    fn download_update(&mut self) {
+        let UpdateStatus::Available(release) = &self.update else {
+            return;
+        };
+        if !release.installable() {
+            return;
+        }
+        let (release, send) = (release.clone(), self.send.clone());
+        let dir = self.storage.dir().join("update");
+        self.update = UpdateStatus::Downloading(0);
+        thread::spawn(move || {
+            let result = update::download(&release, &dir, |percent| {
+                send(Msg::UpdateProgress(percent));
+            });
+            send(Msg::UpdateDownloaded(result));
+        });
+    }
+
     /// 让设置立刻生效。
     fn apply_settings(&mut self, now: u64) {
         self.engine
             .set_prompter_in_practice(self.settings.prompter_in_practice, now);
+        self.engine
+            .set_vision(self.settings.screen_context && screen::SUPPORTED);
         if !self.settings.global_hotkeys {
             self.hotkeys = None;
             self.hotkeys_taken.clear();
@@ -415,14 +529,13 @@ impl Model {
                     id,
                     system,
                     prompt,
+                    screen,
                     timeout,
                 } = job;
-                let result = provider::generate_json(provider, system, prompt, timeout);
-                let result = match (result.content, result.error) {
-                    (Some(content), _) => Ok(content),
-                    (None, error) => {
-                        Err(error.map_or_else(|| "没有返回内容".into(), |error| error.message))
-                    }
+                let result = if screen {
+                    look(provider, system, &prompt, timeout)
+                } else {
+                    answer(provider::generate_json(provider, system, prompt, timeout))
                 };
                 send(Msg::JobDone { id, result });
             });
@@ -664,6 +777,13 @@ impl Model {
         ui.provider.set_if_changed(self.provider.clone());
         ui.probe.set_if_changed(self.probe.clone());
         ui.models.set_if_changed(self.models.clone());
+        ui.glance.set_if_changed(self.glance.clone());
+        let vision = self.engine.vision();
+        ui.screen.set_if_changed(match vision.error() {
+            Some(error) => Err(error.into()),
+            None => Ok(vision.recent(now).map(String::from)),
+        });
+        ui.update.set_if_changed(self.update.clone());
         ui.echo.set_if_changed(self.echo_status.clone());
         ui.credentials.set_if_changed(self.credentials.clone());
         ui.bilibili.set_if_changed(self.bilibili_status.clone());
@@ -673,6 +793,26 @@ impl Model {
         ui.problem.set_if_changed(self.problems.first().cloned());
         ui.data_dir
             .set_if_changed(self.storage.dir().display().to_string());
+    }
+}
+
+/// 截一次屏并交给模型概括。
+fn look(
+    provider: ProviderConfig,
+    system: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let image = screen::capture()?;
+    answer(provider::describe_image(
+        provider, system, prompt, &image, timeout,
+    ))
+}
+
+fn answer(result: ProviderJsonGenerationResult) -> Result<String, String> {
+    match (result.content, result.error) {
+        (Some(content), _) => Ok(content),
+        (None, error) => Err(error.map_or_else(|| "没有返回内容".into(), |error| error.message)),
     }
 }
 

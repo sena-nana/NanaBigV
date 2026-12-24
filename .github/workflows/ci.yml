@@ -51,6 +51,38 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # 有的 runner 镜像不带 NSIS。
+      - name: Find NSIS
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          if (-not (Test-Path "$nsis\makensis.exe")) {
+            choco install nsis -y --no-progress
+            if (-not (Test-Path "$nsis\makensis.exe")) { throw "找不到 makensis" }
+          }
+          $nsis >> $env:GITHUB_PATH
+
+      # 用调试版走一遍 静默安装 → 覆盖安装 → 卸载。
+      - name: Try the installer
+        shell: pwsh
+        run: |
+          cargo build --locked -p bigv-app
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/debug/nanabigv.exe, target/debug/*.dll dist
+          makensis /V2 /DVERSION=0.0.1 "/DSOURCE=$pwd\dist" "/DOUTPUT=$pwd\setup.exe" packaging/installer.nsi
+          if ($LASTEXITCODE) { throw "安装包构建失败" }
+          $app = "$env:LOCALAPPDATA\Programs\NaNaBigV"
+          foreach ($round in 1, 2) {
+            $setup = Start-Process ./setup.exe /S -Wait -PassThru
+            if ($setup.ExitCode) { throw "安装失败：$($setup.ExitCode)" }
+          }
+          foreach ($file in "nanabigv.exe", "onnxruntime.dll", "sherpa-onnx-c-api.dll", "uninstall.exe") {
+            if (-not (Test-Path "$app\$file")) { throw "没有装上 $file" }
+          }
+          # 卸载程序会把自己复制到临时目录再运行；_?= 让它留在原地，才能等它结束。
+          Start-Process "$app\uninstall.exe" "/S _?=$app" -Wait
+          if (Test-Path "$app\nanabigv.exe") { throw "没有卸载干净" }
+
   build-docs:
     name: Build docs
     runs-on: ubuntu-latest

@@ -18,3 +18,5 @@ pub mod provider;
 pub mod safety;
 pub mod storage;
 pub mod transcript;
+pub mod vault;
+pub mod vision;

@@ -234,8 +234,8 @@ impl Api {
         let code = response["code"].as_i64().unwrap_or(-1);
         if code != 0 {
             let reason = explain(code, response["message"].as_str().unwrap_or_default());
-            // 冷却中、上一次的项目还没结束、连接数超限：等一会儿再试。
-            return Err(if matches!(code, 7001 | 7002 | 7010) {
+            // 服务端暂时异常、冷却中、上一次的项目还没结束、连接数超限：等一会儿再试。
+            return Err(if matches!(code, 5000..=5002 | 7001 | 7002 | 7010) {
                 Failure::Restart(reason)
             } else {
                 Failure::Fatal(reason)
@@ -317,7 +317,15 @@ impl Api {
 
 fn explain(code: i64, message: &str) -> String {
     match code {
-        7007 => "身份码错误，请重新获取后填写".into(),
+        4001 => "Access Key ID 无效，请核对（4001）".into(),
+        4002 => "签名不对，请核对 Access Key Secret（4002）".into(),
+        4003 => "电脑时间不准，请校准后重试（4003）".into(),
+        5004 | 5005 => format!("开放平台限制了这个直播间（{code}）"),
+        7001 => "上一次连接正在收尾，稍后自动重试（7001）".into(),
+        7002 => "这个项目已经连着直播间，可能在别处打开了，稍后自动重试（7002）".into(),
+        7007 => "身份码错误，请重新获取后填写（7007）".into(),
+        7010 => "同一个项目在这个直播间打开得太多，稍后自动重试（7010）".into(),
+        8002 => "项目 ID 不对，或密钥没有这个项目的权限（8002）".into(),
         _ => format!("开放平台：{message}（{code}）"),
     }
 }
@@ -465,17 +473,21 @@ fn connect(link: &str) -> Result<Socket, String> {
             }
         };
         // 握手用较长超时，之后用短超时轮询停止标记。
-        let control = stream.try_clone().map_err(|error| error.to_string())?;
-        let timeout = |timeout| {
-            control
-                .set_read_timeout(Some(timeout))
-                .and_then(|()| control.set_write_timeout(Some(TIMEOUT)))
-                .map_err(|error| error.to_string())
-        };
-        timeout(TIMEOUT)?;
-        let (socket, _) = tungstenite::client_tls(request, stream)
+        stream
+            .set_read_timeout(Some(TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
+            .map_err(|error| error.to_string())?;
+        let (mut socket, _) = tungstenite::client_tls(request, stream)
             .map_err(|error| format!("弹幕服务器握手失败：{error}"))?;
-        timeout(POLL)?;
+        // 设在真正读取的句柄上：Windows 上复制出来的句柄各自记超时。
+        let stream = match socket.get_mut() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::Rustls(stream) => &mut stream.sock,
+            _ => return Err("不支持的加密方式".into()),
+        };
+        stream
+            .set_read_timeout(Some(POLL))
+            .map_err(|error| error.to_string())?;
         return Ok(socket);
     }
     Err(format!("无法连接弹幕服务器：{last}"))

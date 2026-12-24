@@ -7,6 +7,7 @@ use crate::ui::{Sender, Ui};
 use bigv_core::clock::now_ms;
 use bigv_core::config::Appearance;
 use bigv_core::storage::Storage;
+use bigv_core::vault;
 use nana_ui::runtime::{CompiledTheme, FrameworkError};
 use nana_ui::{
     ApplicationState, ApplicationWindow, NanaApplication, RoutedInput, RuntimeProgramContext,
@@ -41,6 +42,9 @@ impl App {
         windows: &mut HashMap<WindowId, ApplicationWindow>,
         id: WindowId,
     ) -> RuntimeProgramUpdate {
+        if self.model.quitting() {
+            return self.quit(id);
+        }
         self.schedule();
         let (Some(window), Some((ui, _))) = (windows.get_mut(&id), &self.view) else {
             return RuntimeProgramUpdate::default();
@@ -52,6 +56,14 @@ impl App {
         RuntimeProgramUpdate {
             window_commands: self.window_commands(id),
             ..RuntimeProgramUpdate::redraw(id)
+        }
+    }
+
+    fn quit(&mut self, id: WindowId) -> RuntimeProgramUpdate {
+        self.model.shut_down();
+        RuntimeProgramUpdate {
+            window_commands: vec![WindowCommand::Close(id)],
+            ..RuntimeProgramUpdate::default()
         }
     }
 
@@ -121,8 +133,13 @@ impl ApplicationState for App {
         let paths = NanaApplication::paths().ok_or("无法确定数据目录")?;
         let context = context.clone();
         let send: Sender = Arc::new(move |message| context.dispatch(message));
+        let storage = Storage::new(paths.data()).with_vault(vault::system());
+        let model = Model::load(storage, send.clone(), now_ms());
+        if model.settings().check_updates {
+            send(Msg::CheckUpdate);
+        }
         Ok(Self {
-            model: Model::load(Storage::new(paths.data()), send, now_ms()),
+            model,
             view: None,
             wake_at: None,
             window: (false, false),
@@ -214,11 +231,7 @@ impl ApplicationState for App {
         _: &mut HashMap<WindowId, ApplicationWindow>,
         _: &RuntimeProgramContext<Msg>,
     ) -> RuntimeProgramUpdate {
-        self.model.shut_down();
-        RuntimeProgramUpdate {
-            window_commands: vec![WindowCommand::Close(id)],
-            ..RuntimeProgramUpdate::default()
-        }
+        self.quit(id)
     }
 
     fn theme(&self) -> Arc<CompiledTheme> {

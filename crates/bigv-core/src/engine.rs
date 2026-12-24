@@ -11,6 +11,7 @@ use crate::memory::{MemoryLayer, MemoryStability, MemoryStoreSnapshot, MemoryWri
 use crate::prompter::{self, Prompter, Scene};
 use crate::safety;
 use crate::transcript::{InteractionKind, Line, Reaction, Source, Transcript};
+use crate::vision::{self, Vision};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ macro_rules! scene {
         Scene {
             elapsed_ms: $engine.elapsed_ms($now),
             silence_ms: $engine.silence_ms($now),
+            screen: $engine.vision.recent($now),
             config: &$engine.config,
             host: &$engine.memory.host_profile,
             transcript: &$engine.transcript,
@@ -64,6 +66,8 @@ pub struct Job {
     pub id: u64,
     pub system: &'static str,
     pub prompt: String,
+    /// 需要附上主播当前的画面。
+    pub screen: bool,
     pub timeout: Duration,
 }
 
@@ -122,6 +126,7 @@ pub struct LiveEngine {
     audience_error: Option<String>,
 
     prompter: Prompter,
+    vision: Vision,
     analysing: HashMap<u64, Analysing>,
     analysis_errors: HashMap<u64, String>,
 
@@ -161,6 +166,7 @@ impl LiveEngine {
             interest: vec![],
             audience_error: None,
             prompter: Prompter::default(),
+            vision: Vision::default(),
             analysing: HashMap::new(),
             analysis_errors: HashMap::new(),
             jobs: vec![],
@@ -202,6 +208,11 @@ impl LiveEngine {
             Mode::Live => true,
             Mode::Practice => self.prompter_in_practice,
         })
+    }
+
+    /// 最近的画面概括，或为什么没有。
+    pub fn vision(&self) -> &Vision {
+        &self.vision
     }
 
     pub fn audience_error(&self) -> Option<&str> {
@@ -277,6 +288,10 @@ impl LiveEngine {
         }
     }
 
+    pub fn set_vision(&mut self, on: bool) {
+        self.vision.set_enabled(on);
+    }
+
     // ---- 场次 ----
 
     /// 已经在进行时不重复开始；不满足条件的练习也不会开始。
@@ -310,6 +325,7 @@ impl LiveEngine {
         self.speech_started = None;
         self.quiet_since = now;
         self.prompter = Prompter::default();
+        self.vision.reset();
         self.refresh_library(now);
     }
 
@@ -327,6 +343,7 @@ impl LiveEngine {
             self.round = None;
             self.queue.clear();
             self.prompter.cancel();
+            self.vision.reset();
         } else {
             self.paused_total += now.saturating_sub(self.paused_at);
         }
@@ -342,6 +359,7 @@ impl LiveEngine {
         self.round = None;
         self.queue.clear();
         self.prompter.cancel();
+        self.vision.reset();
         let spoke = self.lines().iter().any(|line| line.source.is_host());
         match session.mode {
             Mode::Live => {
@@ -463,6 +481,14 @@ impl LiveEngine {
         let Some(session) = self.session.filter(|session| !session.paused) else {
             return;
         };
+        // 只更新背景，不触发观众反应，也不触发提词。
+        if self.model_ready && self.vision.due(now) {
+            let job = self.request(vision::SYSTEM, vision::PROMPT.into(), ROUND_TIMEOUT);
+            if let Some(job) = self.jobs.iter_mut().find(|entry| entry.id == job) {
+                job.screen = true;
+            }
+            self.vision.asked(job, now);
+        }
         if session.mode == Mode::Practice {
             self.deliver(now);
             self.react(now);
@@ -527,6 +553,7 @@ impl LiveEngine {
             transcript: &self.transcript,
             heard: self.heard,
             silence_seconds: silence / 1_000,
+            screen: self.vision.recent(now),
             limit,
         });
         let job = self.request(audience::SYSTEM, prompt, ROUND_TIMEOUT);
@@ -621,6 +648,7 @@ impl LiveEngine {
             id,
             system: prompter::SYSTEM,
             prompt,
+            screen: false,
             timeout: ROUND_TIMEOUT,
         });
     }
@@ -713,6 +741,7 @@ impl LiveEngine {
             id: self.last_job,
             system,
             prompt,
+            screen: false,
             timeout,
         });
         self.last_job
@@ -731,6 +760,8 @@ impl LiveEngine {
             if let Some(analysing) = self.analysing.remove(&id) {
                 self.finish_analysis(id, analysing.truncated, result);
             }
+        } else if self.vision.waits_for(job) {
+            self.vision.finish(result, now);
         } else {
             let scene = scene!(self, now);
             self.prompter.finish(job, result, &scene, now);
@@ -1101,5 +1132,27 @@ mod tests {
         assert!(engine.prompter().board.directions.is_empty());
         engine.toggle_covered("topic-cold", T0 + S);
         assert_eq!(engine.prompter().board.directions[0].about, "最近的小事");
+    }
+
+    #[test]
+    fn the_screen_is_background_and_triggers_nothing() {
+        let mut engine = practising();
+        engine.set_vision(true);
+        engine.tick(T0 + S);
+        let job = only_job(&mut engine);
+        assert!(job.screen, "只有看画面的请求，观众没有被触发");
+        let raw = r#"{"summary":"在打 Boss"}"#.to_string();
+        engine.finish(job.id, Ok(raw), T0 + 3 * S);
+        assert!(engine.take_jobs().is_empty());
+
+        say(&mut engine, "这把有点难", T0 + 5 * S);
+        let round = only_job(&mut engine);
+        assert!(!round.screen && round.prompt.contains("在打 Boss"));
+
+        // 暂停后旧画面作废，进行中的请求也不再收。
+        engine.set_paused(true, T0 + 6 * S);
+        assert_eq!(engine.vision().recent(T0 + 6 * S), None);
+        engine.tick(T0 + 200 * S);
+        assert!(engine.take_jobs().is_empty());
     }
 }

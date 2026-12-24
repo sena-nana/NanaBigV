@@ -9,6 +9,7 @@ use crate::clock::now_ms;
 use crate::config::{AppSettings, LiveAssistConfig, default_config};
 use crate::memory::{MemoryStoreSnapshot, empty_memory};
 use crate::provider::ProviderConfig;
+use crate::vault::Vault;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::fs;
@@ -24,8 +25,14 @@ const PROVIDER: (&str, &str) = ("provider-settings.json", "provider");
 const BILIBILI: (&str, &str) = ("bilibili-settings.json", "bilibili");
 const SETTINGS: (&str, &str) = ("app-settings.json", "settings");
 
+/// 放进系统凭据库的密钥；对应的文件里留空。
+const MODEL_KEY: &str = "model-api-key";
+const BILIBILI_SECRET: &str = "bilibili-access-key-secret";
+const BILIBILI_CODE: &str = "bilibili-auth-code";
+
 pub struct Storage {
     dir: PathBuf,
+    vault: Option<Box<dyn Vault>>,
 }
 
 /// 启动时读到的全部数据，以及需要告诉操作者的问题。
@@ -42,7 +49,16 @@ pub struct Loaded {
 
 impl Storage {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            vault: None,
+        }
+    }
+
+    /// 密钥改存到凭据库；没有凭据库时留在文件里。
+    pub fn with_vault(mut self, vault: Option<Box<dyn Vault>>) -> Self {
+        self.vault = vault;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -82,12 +98,29 @@ impl Storage {
             }
         }
 
+        let mut provider: ProviderConfig = self.read(PROVIDER, &mut problems).unwrap_or_default();
+        if self.unlock([(MODEL_KEY, &mut provider.api_key)], &mut problems)
+            && let Err(error) = self.save_provider(&provider)
+        {
+            problems.push(format!("把模型密钥移入系统凭据库失败：{error}"));
+        }
+        let mut bilibili: Credentials = self.read(BILIBILI, &mut problems).unwrap_or_default();
+        let secrets = [
+            (BILIBILI_SECRET, &mut bilibili.access_key_secret),
+            (BILIBILI_CODE, &mut bilibili.auth_code),
+        ];
+        if self.unlock(secrets, &mut problems)
+            && let Err(error) = self.save_bilibili(&bilibili)
+        {
+            problems.push(format!("把 B 站密钥移入系统凭据库失败：{error}"));
+        }
+
         Loaded {
             config,
             practices,
             memory,
-            provider: self.read(PROVIDER, &mut problems).unwrap_or_default(),
-            bilibili: self.read(BILIBILI, &mut problems).unwrap_or_default(),
+            provider,
+            bilibili,
             settings: self.read(SETTINGS, &mut problems).unwrap_or_default(),
             problems,
         }
@@ -106,15 +139,67 @@ impl Storage {
     }
 
     pub fn save_provider(&self, provider: &ProviderConfig) -> io::Result<()> {
-        self.write(PROVIDER, provider)
+        let mut kept = provider.clone();
+        let locked = self.lock([(MODEL_KEY, &mut kept.api_key)]);
+        self.write(PROVIDER, &kept).and(locked)
     }
 
     pub fn save_bilibili(&self, credentials: &Credentials) -> io::Result<()> {
-        self.write(BILIBILI, credentials)
+        let mut kept = credentials.clone();
+        let locked = self.lock([
+            (BILIBILI_SECRET, &mut kept.access_key_secret),
+            (BILIBILI_CODE, &mut kept.auth_code),
+        ]);
+        self.write(BILIBILI, &kept).and(locked)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> io::Result<()> {
         self.write(SETTINGS, settings)
+    }
+
+    /// 从凭据库补上密钥。返回 `true` 表示文件里还有明文，需要重新保存一次。
+    fn unlock<const N: usize>(
+        &self,
+        secrets: [(&str, &mut String); N],
+        problems: &mut Vec<String>,
+    ) -> bool {
+        let Some(vault) = &self.vault else {
+            return false;
+        };
+        let mut plain = false;
+        for (name, secret) in secrets {
+            // 文件里有值时以文件为准：来自旧版，或上次没能写进凭据库。
+            if !secret.is_empty() {
+                plain = true;
+                continue;
+            }
+            match vault.get(name) {
+                Ok(value) => *secret = value.unwrap_or_default(),
+                Err(error) => {
+                    problems.push(format!("读取系统凭据库失败，需要重新填写密钥：{error}"))
+                }
+            }
+        }
+        plain
+    }
+
+    /// 把密钥写进凭据库，并从要落盘的内容里清掉；写不进去的留在文件里，不丢。
+    fn lock<const N: usize>(&self, secrets: [(&str, &mut String); N]) -> io::Result<()> {
+        let Some(vault) = &self.vault else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for (name, secret) in secrets {
+            match vault.set(name, secret) {
+                Ok(()) => secret.clear(),
+                Err(error) => {
+                    result = Err(io::Error::other(format!(
+                        "系统凭据库不可用，密钥暂时明文存在数据目录：{error}"
+                    )));
+                }
+            }
+        }
+        result
     }
 
     fn read<T: DeserializeOwned>(
@@ -168,7 +253,9 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -269,5 +356,82 @@ mod tests {
         config.plans[0].title = "改过的标题".into();
         storage.save_config(&config).unwrap();
         assert_eq!(storage.load().config, config);
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeVault {
+        entries: Arc<Mutex<HashMap<String, String>>>,
+        broken: bool,
+    }
+
+    impl Vault for FakeVault {
+        fn get(&self, name: &str) -> Result<Option<String>, String> {
+            Ok(self.entries.lock().unwrap().get(name).cloned())
+        }
+
+        fn set(&self, name: &str, secret: &str) -> Result<(), String> {
+            if self.broken {
+                return Err("拒绝访问".into());
+            }
+            let mut entries = self.entries.lock().unwrap();
+            match secret {
+                "" => entries.remove(name),
+                _ => entries.insert(name.into(), secret.into()),
+            };
+            Ok(())
+        }
+    }
+
+    fn secrets(dir: &Path) -> String {
+        [PROVIDER, BILIBILI]
+            .map(|(file, _)| fs::read_to_string(dir.join(file)).unwrap_or_default())
+            .concat()
+    }
+
+    #[test]
+    fn plain_keys_move_into_the_vault() {
+        let old = storage();
+        let provider = ProviderConfig {
+            api_key: "sk-old".into(),
+            ..ProviderConfig::default()
+        };
+        let bilibili = Credentials {
+            access_key_id: "id".into(),
+            access_key_secret: "ak-old".into(),
+            auth_code: "code-old".into(),
+            ..Credentials::default()
+        };
+        old.save_provider(&provider).unwrap();
+        old.save_bilibili(&bilibili).unwrap();
+        assert!(secrets(old.dir()).contains("sk-old"));
+
+        let vault = FakeVault::default();
+        let storage = Storage::new(old.dir()).with_vault(Some(Box::new(vault.clone())));
+        for _ in 0..2 {
+            let loaded = storage.load();
+            assert_eq!(loaded.problems, Vec::<String>::new());
+            assert_eq!(loaded.provider, provider);
+            assert!(loaded.bilibili == bilibili);
+            assert!(!secrets(old.dir()).contains("-old"), "文件里不留密钥");
+        }
+        // 清空密钥后，凭据库里也没有了。
+        storage.save_provider(&ProviderConfig::default()).unwrap();
+        assert_eq!(vault.entries.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_broken_vault_never_loses_the_key() {
+        let storage = storage().with_vault(Some(Box::new(FakeVault {
+            broken: true,
+            ..FakeVault::default()
+        })));
+        let provider = ProviderConfig {
+            api_key: "sk-new".into(),
+            ..ProviderConfig::default()
+        };
+        assert!(storage.save_provider(&provider).is_err());
+        let loaded = storage.load();
+        assert_eq!(loaded.provider, provider);
+        assert_eq!(loaded.problems.len(), 1);
     }
 }

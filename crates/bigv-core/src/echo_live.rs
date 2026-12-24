@@ -90,17 +90,17 @@ fn connect(url: &str) -> Result<WebSocket<TcpStream>, String> {
         match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
             Ok(stream) => {
                 // 握手用较长超时，之后用短超时轮询停止标记。
-                let setup = |timeout| {
-                    stream
-                        .set_read_timeout(Some(timeout))
-                        .map_err(|error| error.to_string())
-                };
-                setup(CONNECT_TIMEOUT)?;
+                stream
+                    .set_read_timeout(Some(CONNECT_TIMEOUT))
+                    .map_err(|error| error.to_string())?;
                 let (socket, _) = tungstenite::client(request, &stream)
                     .map_err(|error| format!("Echo-Live 握手失败：{error}"))
                     .map(|(socket, response)| (socket.get_ref().try_clone(), response))?;
-                setup(POLL)?;
                 let stream = socket.map_err(|error| error.to_string())?;
+                // Windows 上复制出来的句柄各自记超时，必须设在之后真正读取的那个上。
+                stream
+                    .set_read_timeout(Some(POLL))
+                    .map_err(|error| error.to_string())?;
                 return Ok(WebSocket::from_raw_socket(
                     stream,
                     tungstenite::protocol::Role::Client,

@@ -33,6 +33,8 @@ crates/bigv-app/src/
 ├── voice.rs              主播语音的状态与后台线程
 ├── navigation.rs         直播台与管理界面里的位置
 ├── hotkeys.rs            全局快捷键（仅 Windows）
+├── screen.rs             截取主屏幕（仅 Windows）
+├── update.rs             检查、下载和安装更新
 ├── theme.rs              深浅主题的颜色、圆角和阴影
 ├── widgets.rs            页面骨架、表单行与小部件
 ├── card_activation.rs    补上 NanaUI 可选卡片的点击处理
@@ -55,6 +57,14 @@ cargo test --workspace
 BIGV_SPEECH_DIR=<模型目录> BIGV_SPEECH_WAVS=<16 kHz 单声道 WAV 目录> cargo test -p bigv-speech -- --ignored --nocapture
 ```
 
+观众反应、提词和分析也可以用真实模型跑一遍：同一个故事拖沓和清楚各讲一次，打印全过程并比较反应。
+
+```bash
+BIGV_MODEL_URL=<接口地址> BIGV_MODEL=<模型名> BIGV_MODEL_KEY=<密钥，可不填> BIGV_PROMPTER=1 cargo test -p bigv-core --test real_model -- --ignored --nocapture
+```
+
+凭据库和截屏的测试只在 Windows 上编译运行，由 CI 覆盖。
+
 ## 文档站
 
 ```bash
@@ -65,7 +75,12 @@ npm run dev
 
 ## 发布
 
-推送 `v*` 标签后，CI 在 Windows 上测试并构建，把 `nanabigv.exe` 和语音识别用的 DLL 打成 `nanabigv-windows-x64.zip`，附到草稿 Release。DLL 必须和 exe 放在同一目录。版本号在根目录 `Cargo.toml` 的 `workspace.package.version`。
+1. 改根目录 `Cargo.toml` 的 `workspace.package.version`，提交。
+2. 推送同版本的标签，例如 `v0.2.0`。标签和版本号不一致时构建会失败，因为应用按版本号判断要不要更新。
+3. CI 在 Windows 上测试并构建，把 `NaNaBigV-<版本>-setup.exe` 和 `nanabigv-windows-x64.zip` 附到草稿 Release。
+4. 检查后手动发布。发布前，已安装的应用看不到这个版本；预发布版本也不会提示。
+
+安装脚本是 `packaging/installer.nsi`，装了 NSIS 就能在本地构建，Linux 上也可以。安装包的文件名必须以 `-setup.exe` 结尾，应用靠它找安装包。解压版的 DLL 必须和 exe 放在同一目录。
 
 ## 升级 sherpa-onnx
 
