@@ -162,7 +162,10 @@ pub fn prompt(practice: &Practice, previous_goals: &[String]) -> (String, bool) 
             "progress": [{"goal": "照抄 previousGoals 里的一条", "change": "better | same | unclear", "note": "依据"}],
         },
         "constraints": [
-            "points 按重要程度排列，不超过 10 条，至少有一条 good（确实没有就不写）",
+            "points 按重要程度排列，不超过 10 条",
+            "有悬念、有画面、引出反应或让投入程度上升的地方是做得好的，good 写 true，不硬挑毛病；没有就不写",
+            "每条 comment 只谈那一句的具体内容，不同的条目不说同样的话",
+            "rewrite 要比原话更抓人，不加“我感到很惊讶”这类直接说出感受的话",
             "quote 必须逐字出现在文字稿里，编造的引用会被丢弃",
             "观众沉默也是反应：对照沉默和投入程度下降的位置找原因",
             "不评价语气、音量和表情，文字稿里看不出来",

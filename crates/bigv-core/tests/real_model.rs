@@ -1,7 +1,7 @@
 //! 用真实模型看效果：同一个故事，讲得清楚和讲得拖沓各练一场。需要模型服务，因此默认跳过：
 //!
 //! `BIGV_MODEL_URL=http://127.0.0.1:8080/v1 BIGV_MODEL=<模型名> BIGV_MODEL_KEY=<密钥>`
-//! `cargo test -p bigv-core --test real_model -- --ignored --nocapture`
+//! `cargo test -p bigv-core --test real_model -- --ignored --nocapture --test-threads 1`
 //!
 //! 断言只检查大方向；是否自然、有没有用，要看打印出来的内容。
 
@@ -9,7 +9,7 @@ use bigv_core::config::default_config;
 use bigv_core::engine::{Job, LiveEngine, Mode};
 use bigv_core::memory::empty_memory;
 use bigv_core::provider::{ProviderConfig, generate_json};
-use bigv_core::transcript::Source;
+use bigv_core::transcript::{InteractionKind, Reaction, Source};
 use std::time::{Duration, Instant};
 
 const T0: u64 = 1_700_000_000_000;
@@ -81,12 +81,7 @@ fn practise(engine: &mut LiveEngine, story: &[&str], start: u64) -> Outcome {
             engine.tick(*now);
             for job in engine.take_jobs() {
                 let id = job.id;
-                let kind = if job.system.contains("提词员") {
-                    "提词"
-                } else {
-                    "观众"
-                };
-                let result = ask(job, kind);
+                let result = ask(job, "观众");
                 engine.finish(id, result, *now + LATENCY_MS);
             }
             for line in engine.lines().iter().filter(|line| line.id > shown) {
@@ -101,12 +96,6 @@ fn practise(engine: &mut LiveEngine, story: &[&str], start: u64) -> Outcome {
         }
         if let Some(error) = engine.audience_error() {
             println!("    观众请求失败：{error}");
-        }
-        for direction in &engine.prompter().board.directions {
-            println!(
-                "    提词 {:?}〔{}〕{}",
-                direction.kind, direction.about, direction.say
-            );
         }
     };
     for sentence in story {
@@ -149,7 +138,6 @@ fn analyse(engine: &mut LiveEngine, now: u64) {
 #[ignore = "需要真实模型"]
 fn a_clear_story_holds_the_audience_better_than_a_dull_one() {
     let mut engine = LiveEngine::new(default_config(), empty_memory(), vec![], true, T0);
-    engine.set_prompter_in_practice(std::env::var_os("BIGV_PROMPTER").is_some(), T0);
     println!("—— 拖沓 ——");
     let dull = practise(&mut engine, &DULL, T0);
     analyse(&mut engine, T0 + 500_000);
@@ -160,4 +148,50 @@ fn a_clear_story_holds_the_audience_better_than_a_dull_one() {
     let end = |outcome: &Outcome| *outcome.interest.last().expect("观众至少反应过一轮");
     assert!(end(&clear) > end(&dull), "讲得清楚时，观众最后应当更投入");
     assert!(clear.messages > dull.messages, "讲得拖沓时，弹幕应当更少");
+}
+
+/// 直播时的提词：有人提问、讲了一段、冷场，各看一次给出的方向。
+#[test]
+#[ignore = "需要真实模型"]
+fn the_prompter_follows_the_audience_and_the_story() {
+    let mut engine = LiveEngine::new(default_config(), empty_memory(), vec![], true, T0);
+    engine.start(Mode::Live, T0);
+    let mut now = T0;
+    let mut check = |engine: &mut LiveEngine, what: &str, seconds: u64| {
+        println!("—— {what} ——");
+        for _ in 0..seconds {
+            now += 1_000;
+            engine.tick(now);
+            for job in engine.take_jobs() {
+                let id = job.id;
+                let result = ask(job, "提词");
+                engine.finish(id, result, now);
+            }
+        }
+        let prompter = engine.prompter();
+        assert_eq!(prompter.error, None);
+        for direction in &prompter.board.directions {
+            println!(
+                "{:?}〔{}〕{}",
+                direction.kind, direction.about, direction.say
+            );
+        }
+        assert!(!prompter.board.directions.is_empty());
+        now
+    };
+
+    engine.submit_host(Source::Voice, CLEAR[1], T0);
+    engine.submit_host(Source::Voice, CLEAR[2], T0);
+    let now = check(&mut engine, "讲了一段", 12);
+    engine.submit_reaction(
+        Reaction {
+            name: "观众甲".into(),
+            kind: InteractionKind::Danmaku,
+            text: "那锅里的面后来怎么样了".into(),
+            amount: None,
+        },
+        now,
+    );
+    check(&mut engine, "有人提问", 12);
+    check(&mut engine, "冷场", 40);
 }

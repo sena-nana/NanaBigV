@@ -274,8 +274,13 @@ pub fn apply(
             let change = change.clamp(-MAX_CHANGE, MAX_CHANGE);
             member.interest = (f64::from(member.interest) + change).clamp(0.0, 100.0) as u8;
         }
-        if let Some(note) = update["note"].as_str() {
-            member.note = note.trim().chars().take(NOTE_CHARS).collect();
+        // 没写新印象就保留原来的，不让观众失忆。
+        if let Some(note) = update["note"]
+            .as_str()
+            .map(str::trim)
+            .filter(|it| !it.is_empty())
+        {
+            member.note = note.chars().take(NOTE_CHARS).collect();
         }
     }
     let allowed = allowed_types(channels);
@@ -486,7 +491,7 @@ mod tests {
     #[test]
     fn staying_silent_is_a_valid_reaction() {
         let mut cast = cast(&default_config(), &empty_memory(), 0);
-        let raw = r#"{"members":[{"id":"v1","change":-12,"note":"一直在铺垫"},{"id":"v99","change":-1},{"id":"v3","change":"-90"}],"messages":[]}"#;
+        let raw = r#"{"members":[{"id":"v1","change":-12,"note":"一直在铺垫"},{"id":"v1","note":" "},{"id":"v99","change":-1},{"id":"v3","change":"-90"}],"messages":[]}"#;
         assert_eq!(apply(raw, &mut cast, Channels::default(), 4), Ok(vec![]));
         assert_eq!(
             (cast[0].interest, cast[0].note.as_str()),

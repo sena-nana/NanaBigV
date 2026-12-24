@@ -57,10 +57,10 @@ cargo test --workspace
 BIGV_SPEECH_DIR=<模型目录> BIGV_SPEECH_WAVS=<16 kHz 单声道 WAV 目录> cargo test -p bigv-speech -- --ignored --nocapture
 ```
 
-观众反应、提词和分析也可以用真实模型跑一遍：同一个故事拖沓和清楚各讲一次，打印全过程并比较反应。
+观众反应、提词和分析也可以用真实模型跑一遍：同一个故事拖沓和清楚各讲一次，打印全过程并比较反应；再模拟一段直播，看提词的方向。
 
 ```bash
-BIGV_MODEL_URL=<接口地址> BIGV_MODEL=<模型名> BIGV_MODEL_KEY=<密钥，可不填> BIGV_PROMPTER=1 cargo test -p bigv-core --test real_model -- --ignored --nocapture
+BIGV_MODEL_URL=<接口地址> BIGV_MODEL=<模型名> BIGV_MODEL_KEY=<密钥，可不填> cargo test -p bigv-core --test real_model -- --ignored --nocapture --test-threads 1
 ```
 
 凭据库和截屏的测试只在 Windows 上编译运行，由 CI 覆盖。
